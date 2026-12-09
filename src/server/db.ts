@@ -802,12 +802,61 @@ export async function addRevisao(rev: RevisaoLaudo): Promise<RevisaoLaudo> {
       [id, aeronaveId, componenteId || null, data, horasNaRevisao, descricao, tipo, nomeAnexo || null, dadosAnexo || null]
     );
 
-    // Se a revisão foi em um componente específico, atualiza suas datas de última revisão
+    // Se a revisão foi em um componente específico, atualiza suas horas, data da última revisão e anexa o laudo ao componente
     if (componenteId) {
-      await p.query(
-        `UPDATE componentes SET horas_instalacao = $1, ultima_revisao_horas = 0, ultima_revisao_data = $2 WHERE id = $3`,
-        [horasNaRevisao, data, componenteId]
+      const compRes = await p.query(
+        'SELECT sistema, nome_anexo, dados_anexo, anexos FROM componentes WHERE id = $1',
+        [componenteId]
       );
+      const compRow = compRes.rows[0];
+      const sistemaComp = compRow?.sistema || 'celula';
+      const aeroRes = await p.query('SELECT horas_totais FROM aeronaves WHERE id = $1', [aeronaveId]);
+      const horasCelulaAtual = aeroRes.rows[0] ? Number(aeroRes.rows[0].horas_totais || horasNaRevisao) : horasNaRevisao;
+
+      let anexosList: { nome: string; dados: string }[] = [];
+      if (compRow?.anexos) {
+        try {
+          const parsed = typeof compRow.anexos === 'string' ? JSON.parse(compRow.anexos) : compRow.anexos;
+          if (Array.isArray(parsed)) {
+            anexosList = parsed.filter((a: any) => a && a.nome && a.dados);
+          }
+        } catch {
+          anexosList = [];
+        }
+      }
+      if (anexosList.length === 0 && compRow?.nome_anexo && compRow?.dados_anexo) {
+        anexosList = [{ nome: compRow.nome_anexo, dados: compRow.dados_anexo }];
+      }
+
+      if (nomeAnexo && dadosAnexo) {
+        const alreadyExists = anexosList.some(
+          (a) => a.nome === nomeAnexo && a.dados === dadosAnexo
+        );
+        if (!alreadyExists) {
+          anexosList.push({ nome: nomeAnexo, dados: dadosAnexo });
+        }
+      }
+
+      const primaryNome = anexosList[0]?.nome || compRow?.nome_anexo || null;
+      const primaryDados = anexosList[0]?.dados || compRow?.dados_anexo || null;
+      const anexosJson = anexosList.length > 0 ? JSON.stringify(anexosList) : null;
+
+      if (sistemaComp === 'motor') {
+        await p.query(
+          `UPDATE componentes SET horas_instalacao = $1, horas_instalacao_motor = $2, ultima_revisao_horas = 0, ultima_revisao_data = $3, nome_anexo = $4, dados_anexo = $5, anexos = $6 WHERE id = $7`,
+          [horasCelulaAtual, horasNaRevisao, data, primaryNome, primaryDados, anexosJson, componenteId]
+        );
+      } else if (sistemaComp === 'helice') {
+        await p.query(
+          `UPDATE componentes SET horas_instalacao = $1, horas_instalacao_helice = $2, ultima_revisao_horas = 0, ultima_revisao_data = $3, nome_anexo = $4, dados_anexo = $5, anexos = $6 WHERE id = $7`,
+          [horasCelulaAtual, horasNaRevisao, data, primaryNome, primaryDados, anexosJson, componenteId]
+        );
+      } else {
+        await p.query(
+          `UPDATE componentes SET horas_instalacao = $1, ultima_revisao_horas = 0, ultima_revisao_data = $2, nome_anexo = $3, dados_anexo = $4, anexos = $5 WHERE id = $6`,
+          [horasNaRevisao, data, primaryNome, primaryDados, anexosJson, componenteId]
+        );
+      }
     }
     
     return rev;

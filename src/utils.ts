@@ -45,7 +45,7 @@ const DATA_ATUAL_PADRAO = obterDataHojeISO();
 export function calcularAlerta(
   comp: ComponenteControlado,
   aero: Aeronave,
-  dataAtualISO: string = DATA_ATUAL_PADRAO
+  dataAtualISO: string = obterDataHojeISO()
 ): AlertaManutencao {
   const { limiteHoras, limiteDias, ultimaRevisaoHoras, ultimaRevisaoData, horasInstalacao, sistema, dataInstalacao, condicao } = comp;
   
@@ -103,8 +103,11 @@ export function calcularAlerta(
   let diasRestantes = 999999;
   let dataVencimento = '';
   
-  // Se for overhauled, considera a data da última revisão como data de referência. Caso contrário, a de instalação.
-  const dataRef = (condicao === 'overhaul' && ultimaRevisaoData) ? ultimaRevisaoData : dataInstalacao;
+  // Considera a data da última revisão se o componente for overhauled ou se houver revisão registrada após a instalação
+  const dataRef =
+    ultimaRevisaoData && (condicao === 'overhaul' || !dataInstalacao || ultimaRevisaoData > dataInstalacao)
+      ? ultimaRevisaoData
+      : dataInstalacao;
   
   if (limiteDias > 0 && dataRef) {
     dataVencimento = adicionarDias(dataRef, limiteDias);

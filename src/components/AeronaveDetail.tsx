@@ -444,9 +444,15 @@ export default function AeronaveDetail({
     e.preventDefault();
     if (!compNome.trim()) return;
 
-    // Salva exatamente as horas informadas de uso acumulado do componente
+    // Salva exatamente as horas informadas de uso acumulado do componente, preservando revisões já registradas após a instalação
+    const hasPosteriorRevisao = Boolean(
+      compEditing && compUltimaRevisaoData && (!compDataInstalacao || compUltimaRevisaoData > compDataInstalacao)
+    );
     const dbUltimaRevisaoHoras = compCondicao === 'novo' ? 0 : Number(compUltimaRevisaoHoras || 0);
-    const dbUltimaRevisaoData = compCondicao === 'novo' ? compDataInstalacao : (compUltimaRevisaoData || compDataInstalacao);
+    const dbUltimaRevisaoData =
+      compCondicao === 'novo' && !hasPosteriorRevisao
+        ? compDataInstalacao
+        : (compUltimaRevisaoData || compDataInstalacao);
 
     const compPayload = {
       id: compEditing?.id,
@@ -850,7 +856,7 @@ export default function AeronaveDetail({
   // Prepara formulário de laudo direcionado para um componente
   const openRevisaoForComponente = (c: ComponenteControlado) => {
     setRevComponenteId(c.id);
-    setRevHoras(aeronave.horasTotais);
+    setRevHoras(getAeronaveHoursForSistema(c.sistema || 'celula'));
     setRevDescricao(`Inspeção periódica realizada no componente ${c.nome}. PN: ${c.partNumber}, SN: ${c.serialNumber}.`);
     setIsRevFormOpen(true);
     setActiveTab('laudos');
@@ -1025,7 +1031,7 @@ export default function AeronaveDetail({
             }`}
           >
             <BookOpen className="w-4 h-4" />
-            Cadernetas ({cadernetas.length})
+            Cadernetas & FCDA ({cadernetas.length})
           </button>
 
           <button
@@ -1801,43 +1807,109 @@ export default function AeronaveDetail({
                     </div>
                   )}
 
-                  {compAttachments.length > 0 ? (
-                    <div className="space-y-1.5 pt-1">
-                      {compAttachments.map((anexo, index) => (
-                        <div
-                          key={`${anexo.nome}-${index}`}
-                          className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-slate-950/60 border border-slate-800 text-xs"
-                        >
-                          <div className="flex items-center gap-2 min-w-0">
-                            <Paperclip className="w-3.5 h-3.5 text-sky-400 flex-shrink-0" />
-                            <span className="text-slate-200 truncate">{anexo.nome}</span>
-                          </div>
-                          <div className="flex items-center gap-1 flex-shrink-0">
-                            <a
-                              href={anexo.dados}
-                              download={anexo.nome}
-                              className="p-1 text-slate-400 hover:text-sky-400 rounded-md hover:bg-slate-800 transition-colors"
-                              title="Baixar arquivo"
-                            >
-                              <Download className="w-3.5 h-3.5" />
-                            </a>
-                            {!isCompReadOnly && (
+                  {(() => {
+                    const revAnexos = compEditing
+                      ? revisoes
+                          .filter(
+                            (r) =>
+                              r.componenteId === compEditing.id &&
+                              r.nomeAnexo &&
+                              r.dadosAnexo &&
+                              !compAttachments.some(
+                                (a) => a.nome === r.nomeAnexo && a.dados === r.dadosAnexo
+                              )
+                          )
+                          .map((r) => ({
+                            id: r.id,
+                            data: r.data,
+                            nome: r.nomeAnexo as string,
+                            dados: r.dadosAnexo as string,
+                          }))
+                      : [];
+
+                    if (compAttachments.length === 0 && revAnexos.length === 0) {
+                      return isCompReadOnly ? (
+                        <p className="text-xs text-slate-500 italic py-2">Nenhum documento anexado a este componente.</p>
+                      ) : null;
+                    }
+
+                    return (
+                      <div className="space-y-1.5 pt-1">
+                        {compAttachments.map((anexo, index) => (
+                          <div
+                            key={`${anexo.nome}-${index}`}
+                            className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-slate-950/60 border border-slate-800 text-xs"
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              <Paperclip className="w-3.5 h-3.5 text-sky-400 flex-shrink-0" />
+                              <span className="text-slate-200 truncate">{anexo.nome}</span>
+                            </div>
+                            <div className="flex items-center gap-1 flex-shrink-0">
                               <button
                                 type="button"
-                                onClick={() => handleRemoveCompAttachment(index)}
-                                className="p-1 text-slate-400 hover:text-red-400 rounded-md hover:bg-slate-800 transition-colors cursor-pointer"
-                                title="Remover anexo"
+                                onClick={() => setPdfPreview(anexo)}
+                                className="p-1 text-slate-400 hover:text-sky-400 rounded-md hover:bg-slate-800 transition-colors cursor-pointer"
+                                title="Visualizar arquivo"
                               >
-                                <X className="w-3.5 h-3.5" />
+                                <Eye className="w-3.5 h-3.5" />
                               </button>
-                            )}
+                              <a
+                                href={anexo.dados}
+                                download={anexo.nome}
+                                className="p-1 text-slate-400 hover:text-sky-400 rounded-md hover:bg-slate-800 transition-colors"
+                                title="Baixar arquivo"
+                              >
+                                <Download className="w-3.5 h-3.5" />
+                              </a>
+                              {!isCompReadOnly && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleRemoveCompAttachment(index)}
+                                  className="p-1 text-slate-400 hover:text-red-400 rounded-md hover:bg-slate-800 transition-colors cursor-pointer"
+                                  title="Remover anexo"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                            </div>
                           </div>
-                        </div>
-                      ))}
-                    </div>
-                  ) : isCompReadOnly ? (
-                    <p className="text-xs text-slate-500 italic py-2">Nenhum documento anexado a este componente.</p>
-                  ) : null}
+                        ))}
+
+                        {revAnexos.map((anexo) => (
+                          <div
+                            key={`rev-anexo-${anexo.id}`}
+                            className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-sky-950/25 border border-sky-500/25 text-xs"
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              <Paperclip className="w-3.5 h-3.5 text-sky-400 flex-shrink-0" />
+                              <span className="text-slate-200 truncate">{anexo.nome}</span>
+                              <span className="text-[9px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/25 flex-shrink-0">
+                                Inspeção {formatDataBR(anexo.data)}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-1 flex-shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => setPdfPreview({ nome: anexo.nome, dados: anexo.dados })}
+                                className="p-1 text-slate-400 hover:text-sky-400 rounded-md hover:bg-slate-800 transition-colors cursor-pointer"
+                                title="Visualizar arquivo"
+                              >
+                                <Eye className="w-3.5 h-3.5" />
+                              </button>
+                              <a
+                                href={anexo.dados}
+                                download={anexo.nome}
+                                className="p-1 text-slate-400 hover:text-sky-400 rounded-md hover:bg-slate-800 transition-colors"
+                                title="Baixar arquivo"
+                              >
+                                <Download className="w-3.5 h-3.5" />
+                              </a>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    );
+                  })()}
                 </div>
                 </fieldset>
 
@@ -2020,6 +2092,36 @@ export default function AeronaveDetail({
                                             {c.sistema === 'celula' ? 'Célula' : c.sistema === 'motor' ? 'Motor' : 'Hélice'}
                                           </span>
                                         )}
+                                        {(() => {
+                                          const baseAnexos: AnexoComponente[] =
+                                            c.anexos && c.anexos.length > 0
+                                              ? c.anexos
+                                              : c.nomeAnexo && c.dadosAnexo
+                                              ? [{ nome: c.nomeAnexo, dados: c.dadosAnexo }]
+                                              : [];
+                                          const extraRevCount = revisoes.filter(
+                                            (r) =>
+                                              r.componenteId === c.id &&
+                                              r.nomeAnexo &&
+                                              r.dadosAnexo &&
+                                              !baseAnexos.some(
+                                                (a) => a.nome === r.nomeAnexo && a.dados === r.dadosAnexo
+                                              )
+                                          ).length;
+                                          const totalAnexos = baseAnexos.length + extraRevCount;
+                                          if (totalAnexos === 0) return null;
+                                          return (
+                                            <button
+                                              type="button"
+                                              onClick={() => handleEditComponente(c)}
+                                              className="inline-flex items-center gap-1 text-[9px] px-1.5 py-0.5 rounded-full font-bold bg-slate-800 text-sky-300 border border-slate-700 hover:border-sky-500/40 cursor-pointer"
+                                              title="Ver anexos do componente"
+                                            >
+                                              <Paperclip className="w-2.5 h-2.5" />
+                                              {totalAnexos}
+                                            </button>
+                                          );
+                                        })()}
                                       </div>
                                     </td>
                                     <td className="p-4">
@@ -2064,7 +2166,9 @@ export default function AeronaveDetail({
                                     <td className="p-4">
                                       <div className="space-y-0.5 text-slate-300">
                                         <div>{formatDataBR(c.ultimaRevisaoData || c.dataInstalacao)}</div>
-                                        <div className="text-slate-500 text-[10px] font-mono">Aos {c.horasInstalacao} hs voo</div>
+                                        <div className="text-slate-500 text-[10px] font-mono">
+                                          Aos {c.sistema === 'motor' ? (c.horasInstalacaoMotor ?? c.horasInstalacao) : c.sistema === 'helice' ? (c.horasInstalacaoHelice ?? c.horasInstalacao) : c.horasInstalacao} hs voo
+                                        </div>
                                       </div>
                                     </td>
                                     <td className="p-4 text-right">
@@ -3148,7 +3252,7 @@ export default function AeronaveDetail({
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div>
                   <h3 className="text-base font-display font-bold text-white tracking-tight">
-                    Cadernetas da Aeronave
+                    Cadernetas & FCDA da Aeronave
                   </h3>
                   <p className="text-xs text-slate-400">
                     Gerencie as cadernetas de Célula, Motor e Hélice com identificação completa e múltiplos PDFs anexados.
@@ -3447,7 +3551,12 @@ export default function AeronaveDetail({
                     <label className="block text-xs font-semibold text-slate-400 mb-1.5">Componente Alvo</label>
                     <select
                       value={revComponenteId}
-                      onChange={(e) => setRevComponenteId(e.target.value)}
+                      onChange={(e) => {
+                        const newId = e.target.value;
+                        setRevComponenteId(newId);
+                        const selected = componentes.find(c => c.id === newId);
+                        setRevHoras(getAeronaveHoursForSistema(selected?.sistema || 'celula'));
+                      }}
                       className="w-full bg-slate-1000 border border-slate-700 rounded-xl px-4 py-3 text-sm focus:outline-none focus:border-sky-500 text-slate-100 transition-colors text-slate-200"
                     >
                       <option value="" className="bg-slate-900">-- Aeronave Geral (Geral ou Célula) --</option>
@@ -3484,7 +3593,14 @@ export default function AeronaveDetail({
                     />
                   </div>
                   <div>
-                    <label className="block text-xs font-semibold text-slate-400 mb-1.5">H.V. da Aeronave na Revisão *</label>
+                    <label className="block text-xs font-semibold text-slate-400 mb-1.5">
+                      {(() => {
+                        const sel = componentes.find(c => c.id === revComponenteId);
+                        if (sel?.sistema === 'motor') return 'H.V. do Motor na Revisão *';
+                        if (sel?.sistema === 'helice') return 'H.V. da Hélice na Revisão *';
+                        return 'H.V. da Aeronave (Célula) na Revisão *';
+                      })()}
+                    </label>
                     <input
                       type="number"
                       step="0.1"
@@ -3650,7 +3766,7 @@ export default function AeronaveDetail({
         )}
       </div>
 
-      {/* Modal de Visualização Inline de PDF */}
+      {/* Modal de Visualização Inline de PDF / Imagem */}
       {pdfPreview && (
         <div
           className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-4"
@@ -3663,7 +3779,7 @@ export default function AeronaveDetail({
             <div className="flex items-center justify-between gap-3 px-5 py-3.5 border-b border-slate-800">
               <div className="flex items-center gap-2 min-w-0">
                 <span className="text-[9px] font-extrabold uppercase px-2 py-0.5 rounded bg-red-500/15 text-red-300 border border-red-500/25 flex-shrink-0">
-                  PDF
+                  {pdfPreview.dados.startsWith('data:image/') ? 'IMG' : 'PDF'}
                 </span>
                 <span className="text-sm font-semibold text-white truncate">{pdfPreview.nome}</span>
               </div>
@@ -3674,7 +3790,7 @@ export default function AeronaveDetail({
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-sky-300 bg-sky-500/10 hover:bg-sky-500/20 border border-sky-500/25 rounded-lg transition-colors"
                 >
                   <Download className="w-3.5 h-3.5" />
-                  Baixar PDF
+                  Baixar Arquivo
                 </a>
                 <button
                   type="button"
@@ -3686,12 +3802,20 @@ export default function AeronaveDetail({
                 </button>
               </div>
             </div>
-            <div className="p-3 bg-slate-950">
-              <iframe
-                src={pdfPreview.dados}
-                title={pdfPreview.nome}
-                className="w-full h-[75vh] rounded-xl bg-white"
-              />
+            <div className="p-3 bg-slate-950 flex items-center justify-center">
+              {pdfPreview.dados.startsWith('data:image/') ? (
+                <img
+                  src={pdfPreview.dados}
+                  alt={pdfPreview.nome}
+                  className="max-h-[75vh] max-w-full rounded-xl object-contain"
+                />
+              ) : (
+                <iframe
+                  src={pdfPreview.dados}
+                  title={pdfPreview.nome}
+                  className="w-full h-[75vh] rounded-xl bg-white"
+                />
+              )}
             </div>
           </div>
         </div>

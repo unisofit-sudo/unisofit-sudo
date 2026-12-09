@@ -568,6 +568,14 @@ async function startServer() {
       const rev = req.body;
       if (!rev.id) rev.id = 'rev_' + Math.random().toString(36).substr(2, 9);
       rev.horasNaRevisao = Number(rev.horasNaRevisao || 0);
+      if (rev.horasMotorNaRevisao !== undefined) {
+        rev.horasMotorNaRevisao = Number(rev.horasMotorNaRevisao || 0);
+      }
+      if (rev.horasHeliceNaRevisao !== undefined) {
+        rev.horasHeliceNaRevisao = Number(rev.horasHeliceNaRevisao || 0);
+      }
+      rev.componentesIds = Array.isArray(rev.componentesIds) ? rev.componentesIds : [];
+      rev.inspecoesIds = Array.isArray(rev.inspecoesIds) ? rev.inspecoesIds : [];
       const created = await addRevisao(rev);
       res.status(201).json(created);
     } catch (error: any) {
@@ -650,6 +658,23 @@ async function startServer() {
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
+      plugins:
+        process.env.DISABLE_HMR === 'true'
+          ? [
+              {
+                name: 'disable-hmr-client-ws',
+                enforce: 'post',
+                transform(code, id) {
+                  if (id.includes('vite/dist/client/client.mjs')) {
+                    return code.replace(
+                      'transport.connect(createHMRHandler(handleMessage));',
+                      '/* HMR disabled via DISABLE_HMR */'
+                    );
+                  }
+                },
+              },
+            ]
+          : [],
     });
     app.use(vite.middlewares);
   } else {

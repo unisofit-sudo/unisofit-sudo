@@ -162,13 +162,20 @@ export default function AeronaveDetail({
   const [inspHorasMotor, setInspHorasMotor] = useState(aeronave.horasMotor || 0);
   const [inspOficinaExecutante, setInspOficinaExecutante] = useState('');
 
-  // Formulário: Nova Revisão / Carga de Laudo
+  // Formulário: Nova Revisão / Carga de Laudo / Renovação de CVA
   const [isRevFormOpen, setIsRevFormOpen] = useState(false);
-  const [revData, setRevData] = useState(new Date().toISOString().split('T')[0]);
+  const [revData, setRevData] = useState(obterDataHojeISO());
   const [revHoras, setRevHoras] = useState(aeronave.horasTotais);
-  const [revTipo, setRevTipo] = useState<'preventiva' | 'corretiva' | 'periodica'>('periodica');
+  const [revHorasMotor, setRevHorasMotor] = useState(aeronave.horasMotor || 0);
+  const [revHorasHelice, setRevHorasHelice] = useState(aeronave.horasHelice || 0);
+  const [revTipo, setRevTipo] = useState<'preventiva' | 'corretiva' | 'periodica' | 'cva'>('periodica');
   const [revDescricao, setRevDescricao] = useState('');
   const [revComponenteId, setRevComponenteId] = useState<string>('');
+  const [revCvaCompIds, setRevCvaCompIds] = useState<string[]>([]);
+  const [revCvaInspIds, setRevCvaInspIds] = useState<string[]>([]);
+  const [cvaCompSearch, setCvaCompSearch] = useState('');
+  const [cvaInspSearch, setCvaInspSearch] = useState('');
+  const [revSaving, setRevSaving] = useState(false);
   const [attachmentName, setAttachmentName] = useState('');
   const [attachmentData, setAttachmentData] = useState('');
 
@@ -803,16 +810,43 @@ export default function AeronaveDetail({
     }
   };
 
-  // --- SUBMISSÃO REVISÃO / LAUDO ---
+  // --- SUBMISSÃO REVISÃO / LAUDO / CVA ---
+  const openNovaRevisao = (tipoDefault: 'periodica' | 'cva' = 'periodica') => {
+    setRevTipo(tipoDefault);
+    setRevData(obterDataHojeISO());
+    setRevHoras(aeronave.horasTotais);
+    setRevHorasMotor(aeronave.horasMotor || 0);
+    setRevHorasHelice(aeronave.horasHelice || 0);
+    setRevComponenteId('');
+    setRevCvaCompIds([]);
+    setRevCvaInspIds([]);
+    setCvaCompSearch('');
+    setCvaInspSearch('');
+    setRevDescricao(
+      tipoDefault === 'cva'
+        ? 'Renovação de CVA com cumprimento dos componentes e inspeções periódicas selecionados.'
+        : ''
+    );
+    setAttachmentName('');
+    setAttachmentData('');
+    setIsRevFormOpen(true);
+  };
+
   const handleAddRevisao = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!revDescricao.trim()) return;
 
+    setRevSaving(true);
+    const isCva = revTipo === 'cva';
     const payload = {
       aeronaveId: aeronave.id,
-      componenteId: revComponenteId || undefined,
+      componenteId: isCva ? undefined : (revComponenteId || undefined),
+      componentesIds: isCva ? revCvaCompIds : (revComponenteId ? [revComponenteId] : []),
+      inspecoesIds: isCva ? revCvaInspIds : [],
       data: revData,
-      horasNaRevisao: Number(revHoras),
+      horasNaRevisao: Number(revHoras || 0),
+      horasMotorNaRevisao: isCva ? Number(revHorasMotor || 0) : undefined,
+      horasHeliceNaRevisao: isCva ? Number(revHorasHelice || 0) : undefined,
       tipo: revTipo,
       descricao: revDescricao.trim(),
       nomeAnexo: attachmentName || undefined,
@@ -829,17 +863,22 @@ export default function AeronaveDetail({
         setIsRevFormOpen(false);
         setRevDescricao('');
         setRevComponenteId('');
+        setRevCvaCompIds([]);
+        setRevCvaInspIds([]);
         setAttachmentName('');
         setAttachmentData('');
-        fetchData(); // Recarrega dados locais das revisões e as horas recalculadas dos componentes!
+        await fetchData(); // Recarrega revisões, componentes e inspeções atualizados!
+        onRefreshAeronave();
       }
     } catch (e) {
       console.error(e);
+    } finally {
+      setRevSaving(false);
     }
   };
 
   const handleDeleteRevisao = async (id: string) => {
-    if (confirm('Tem certeza de que deseja excluir este laudo de revisão?')) {
+    if (confirm('Tem certeza de que deseja excluir este registro de revisão/CVA?')) {
       try {
         const res = await fetch(`/api/revisoes/${id}`, { method: 'DELETE' });
         if (res.ok) fetchData();
@@ -855,9 +894,15 @@ export default function AeronaveDetail({
 
   // Prepara formulário de laudo direcionado para um componente
   const openRevisaoForComponente = (c: ComponenteControlado) => {
+    setRevTipo('periodica');
+    setRevData(obterDataHojeISO());
     setRevComponenteId(c.id);
+    setRevCvaCompIds([]);
+    setRevCvaInspIds([]);
     setRevHoras(getAeronaveHoursForSistema(c.sistema || 'celula'));
     setRevDescricao(`Inspeção periódica realizada no componente ${c.nome}. PN: ${c.partNumber}, SN: ${c.serialNumber}.`);
+    setAttachmentName('');
+    setAttachmentData('');
     setIsRevFormOpen(true);
     setActiveTab('laudos');
   };
@@ -1043,7 +1088,7 @@ export default function AeronaveDetail({
             }`}
           >
             <FileText className="w-4 h-4" />
-            Laudos & Inspeções ({revisoes.length})
+            Revisões, Inspeções & CVA ({revisoes.length})
           </button>
         </div>
       )}
@@ -1812,7 +1857,8 @@ export default function AeronaveDetail({
                       ? revisoes
                           .filter(
                             (r) =>
-                              r.componenteId === compEditing.id &&
+                              (r.componenteId === compEditing.id ||
+                                (Array.isArray(r.componentesIds) && r.componentesIds.includes(compEditing.id))) &&
                               r.nomeAnexo &&
                               r.dadosAnexo &&
                               !compAttachments.some(
@@ -2101,7 +2147,8 @@ export default function AeronaveDetail({
                                               : [];
                                           const extraRevCount = revisoes.filter(
                                             (r) =>
-                                              r.componenteId === c.id &&
+                                              (r.componenteId === c.id ||
+                                                (Array.isArray(r.componentesIds) && r.componentesIds.includes(c.id))) &&
                                               r.nomeAnexo &&
                                               r.dadosAnexo &&
                                               !baseAnexos.some(
@@ -3528,14 +3575,20 @@ export default function AeronaveDetail({
 
         {!loading && activeTab === 'laudos' && (
           isRevFormOpen ? (
-            <div className="bg-slate-900 rounded-2xl border border-slate-700/60 shadow-2xl p-6 sm:p-8 space-y-6 w-full max-w-3xl mx-auto animate-fade-in">
+            <div className="bg-slate-900 rounded-2xl border border-slate-700/60 shadow-2xl p-6 sm:p-8 space-y-6 w-full max-w-4xl mx-auto animate-fade-in">
               <div className="flex justify-between items-center pb-4 border-b border-slate-850">
                 <div>
                   <h3 className="text-base font-display font-bold text-white tracking-tight flex items-center gap-2">
                     <FileText className="w-5 h-5 text-sky-400" />
-                    Registrar Nova Ficha de Revisão ou Laudo
+                    {revTipo === 'cva'
+                      ? 'Lançar Renovação de CVA'
+                      : 'Registrar Nova Ficha de Revisão ou Inspeção'}
                   </h3>
-                  <p className="text-xs text-slate-400 mt-0.5">Registre o histórico de manutenção de um componente ou da célula geral e anexe laudos.</p>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    {revTipo === 'cva'
+                      ? 'Selecione os componentes controlados e inspeções periódicas cumpridos nesta renovação de CVA para atualizar automaticamente todos os vencimentos.'
+                      : 'Registre o histórico de manutenção de um componente ou da célula geral e anexe laudos.'}
+                  </p>
                 </div>
                 <button
                   onClick={() => setIsRevFormOpen(false)}
@@ -3546,86 +3599,431 @@ export default function AeronaveDetail({
               </div>
 
               <form onSubmit={handleAddRevisao} className="space-y-6">
-                <div className="grid grid-cols-2 gap-5">
-                  <div className="col-span-2 sm:col-span-1">
-                    <label className="block text-xs font-semibold text-slate-400 mb-1.5">Componente Alvo</label>
-                    <select
-                      value={revComponenteId}
-                      onChange={(e) => {
-                        const newId = e.target.value;
-                        setRevComponenteId(newId);
-                        const selected = componentes.find(c => c.id === newId);
-                        setRevHoras(getAeronaveHoursForSistema(selected?.sistema || 'celula'));
-                      }}
-                      className="w-full bg-slate-1000 border border-slate-700 rounded-xl px-4 py-3 text-sm focus:outline-none focus:border-sky-500 text-slate-100 transition-colors text-slate-200"
-                    >
-                      <option value="" className="bg-slate-900">-- Aeronave Geral (Geral ou Célula) --</option>
-                      {componentes.map(comp => (
-                        <option key={comp.id} value={comp.id} className="bg-slate-900 text-slate-100">Peça: {comp.nome} (P/N: {comp.partNumber || 'ND'})</option>
-                      ))}
-                    </select>
-                  </div>
-
-                  <div className="col-span-2 sm:col-span-1">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-5">
+                  <div>
                     <label className="block text-xs font-semibold text-slate-400 mb-1.5">Tipo de Manutenção *</label>
                     <select
                       required
                       value={revTipo}
-                      onChange={(e) => setRevTipo(e.target.value as any)}
-                      className="w-full bg-slate-1000 border border-slate-700 rounded-xl px-4 py-3 text-sm focus:outline-none focus:border-sky-500 text-slate-100 transition-colors text-slate-200"
+                      onChange={(e) => {
+                        const nextTipo = e.target.value as 'preventiva' | 'corretiva' | 'periodica' | 'cva';
+                        setRevTipo(nextTipo);
+                        if (nextTipo === 'cva') {
+                          setRevHoras(aeronave.horasTotais);
+                          setRevHorasMotor(aeronave.horasMotor || 0);
+                          setRevHorasHelice(aeronave.horasHelice || 0);
+                          if (!revDescricao.trim()) {
+                            setRevDescricao('Renovação de CVA com cumprimento dos componentes e inspeções periódicas selecionados.');
+                          }
+                        }
+                      }}
+                      className="w-full bg-slate-1000 border border-slate-700 rounded-xl px-4 py-3 text-sm focus:outline-none focus:border-sky-500 text-slate-100 transition-colors"
                     >
                       <option value="periodica" className="bg-slate-900">Periódica / Preventiva Requerida</option>
                       <option value="preventiva" className="bg-slate-900">Inspeção Preventiva Opcional</option>
                       <option value="corretiva" className="bg-slate-900">Manutenção Corretiva (Substituição de Peça)</option>
+                      <option value="cva" className="bg-slate-900">Renovação de CVA (Múltiplos Componentes & Inspeções)</option>
                     </select>
                   </div>
+
+                  {revTipo !== 'cva' ? (
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-400 mb-1.5">Componente Alvo</label>
+                      <select
+                        value={revComponenteId}
+                        onChange={(e) => {
+                          const newId = e.target.value;
+                          setRevComponenteId(newId);
+                          const selected = componentes.find(c => c.id === newId);
+                          setRevHoras(getAeronaveHoursForSistema(selected?.sistema || 'celula'));
+                        }}
+                        className="w-full bg-slate-1000 border border-slate-700 rounded-xl px-4 py-3 text-sm focus:outline-none focus:border-sky-500 text-slate-100 transition-colors"
+                      >
+                        <option value="" className="bg-slate-900">-- Aeronave Geral (Geral ou Célula) --</option>
+                        {componentes.map(comp => (
+                          <option key={comp.id} value={comp.id} className="bg-slate-900 text-slate-100">Peça: {comp.nome} (P/N: {comp.partNumber || 'ND'})</option>
+                        ))}
+                      </select>
+                    </div>
+                  ) : (
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-400 mb-1.5">Data da Renovação do CVA *</label>
+                      <input
+                        type="date"
+                        required
+                        value={revData}
+                        onChange={(e) => setRevData(e.target.value)}
+                        className="w-full bg-slate-1000 border border-slate-700 rounded-xl px-4 py-3 text-sm focus:outline-none focus:border-sky-500 text-slate-100 transition-colors"
+                      />
+                    </div>
+                  )}
                 </div>
 
-                <div className="grid grid-cols-2 gap-5">
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-400 mb-1.5">Data da Execução *</label>
-                    <input
-                      type="date"
-                      required
-                      value={revData}
-                      onChange={(e) => setRevData(e.target.value)}
-                      className="w-full bg-slate-1000 border border-slate-700 rounded-xl px-4 py-3 text-sm focus:outline-none focus:border-sky-500 text-slate-100 transition-colors"
-                    />
+                {revTipo !== 'cva' ? (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-5">
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-400 mb-1.5">Data da Execução *</label>
+                      <input
+                        type="date"
+                        required
+                        value={revData}
+                        onChange={(e) => setRevData(e.target.value)}
+                        className="w-full bg-slate-1000 border border-slate-700 rounded-xl px-4 py-3 text-sm focus:outline-none focus:border-sky-500 text-slate-100 transition-colors"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-400 mb-1.5">
+                        {(() => {
+                          const sel = componentes.find(c => c.id === revComponenteId);
+                          if (sel?.sistema === 'motor') return 'H.V. do Motor na Revisão *';
+                          if (sel?.sistema === 'helice') return 'H.V. da Hélice na Revisão *';
+                          return 'H.V. da Aeronave (Célula) na Revisão *';
+                        })()}
+                      </label>
+                      <input
+                        type="number"
+                        step="0.1"
+                        required
+                        value={revHoras}
+                        onChange={(e) => setRevHoras(Number(e.target.value))}
+                        className="w-full bg-slate-1000 border border-slate-700 rounded-xl px-4 py-3 text-sm focus:outline-none focus:border-sky-500 text-slate-100 font-bold font-mono transition-colors"
+                      />
+                    </div>
                   </div>
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-400 mb-1.5">
-                      {(() => {
-                        const sel = componentes.find(c => c.id === revComponenteId);
-                        if (sel?.sistema === 'motor') return 'H.V. do Motor na Revisão *';
-                        if (sel?.sistema === 'helice') return 'H.V. da Hélice na Revisão *';
-                        return 'H.V. da Aeronave (Célula) na Revisão *';
-                      })()}
-                    </label>
-                    <input
-                      type="number"
-                      step="0.1"
-                      required
-                      value={revHoras}
-                      onChange={(e) => setRevHoras(Number(e.target.value))}
-                      className="w-full bg-slate-1000 border border-slate-700 rounded-xl px-4 py-3 text-sm focus:outline-none focus:border-sky-500 text-slate-100 font-bold font-mono transition-colors"
-                    />
+                ) : (
+                  <div className="space-y-5">
+                    {/* Horímetros no momento do CVA */}
+                    <div className="bg-slate-950/60 border border-slate-800 rounded-2xl p-4 space-y-3">
+                      <p className="text-[11px] font-bold uppercase tracking-wider text-sky-400">
+                        Horas da Aeronave na Renovação do CVA
+                      </p>
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-400 mb-1">H.V. Célula *</label>
+                          <input
+                            type="number"
+                            step="0.1"
+                            required
+                            value={revHoras}
+                            onChange={(e) => setRevHoras(Number(e.target.value))}
+                            className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2.5 text-sm focus:outline-none focus:border-sky-500 text-slate-100 font-bold font-mono"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-semibold text-emerald-400 mb-1">H.V. Motor *</label>
+                          <input
+                            type="number"
+                            step="0.1"
+                            required
+                            value={revHorasMotor}
+                            onChange={(e) => setRevHorasMotor(Number(e.target.value))}
+                            className="w-full bg-slate-900 border border-emerald-500/40 rounded-xl px-3.5 py-2.5 text-sm focus:outline-none focus:border-emerald-500 text-slate-100 font-bold font-mono"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-semibold text-amber-400 mb-1">H.V. Hélice *</label>
+                          <input
+                            type="number"
+                            step="0.1"
+                            required
+                            value={revHorasHelice}
+                            onChange={(e) => setRevHorasHelice(Number(e.target.value))}
+                            className="w-full bg-slate-900 border border-amber-500/40 rounded-xl px-3.5 py-2.5 text-sm focus:outline-none focus:border-amber-500 text-slate-100 font-bold font-mono"
+                          />
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Ações rápidas de seleção no CVA */}
+                    <div className="flex flex-wrap items-center justify-between gap-2 bg-purple-500/10 border border-purple-500/25 rounded-xl px-4 py-2.5 text-xs">
+                      <span className="text-purple-200 font-medium">
+                        Selecionados para cumprimento: <strong className="text-white">{revCvaCompIds.length}</strong> componente(s) e <strong className="text-white">{revCvaInspIds.length}</strong> inspeção(ões)
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const vencCompIds = componentes
+                            .filter((c) => {
+                              const al = calcularAlerta(c, aeronave);
+                              return al.status === 'critico' || al.status === 'atencao';
+                            })
+                            .map((c) => c.id);
+                          const vencInspIds = inspecoes
+                            .filter((i) => {
+                              const al = calcularAlertaInspecao(i, aeronave);
+                              return al.status === 'critico' || al.status === 'atencao';
+                            })
+                            .map((i) => i.id);
+                          setRevCvaCompIds(vencCompIds);
+                          setRevCvaInspIds(vencInspIds);
+                        }}
+                        className="px-3 py-1 rounded-lg bg-purple-500/20 hover:bg-purple-500/30 text-purple-200 border border-purple-500/40 font-bold text-[11px] transition-colors cursor-pointer"
+                      >
+                        Marcar Todos Vencidos / Atenção
+                      </button>
+                    </div>
+
+                    {/* Seleção de Componentes Cadastrados */}
+                    <div className="bg-slate-950/60 border border-slate-800 rounded-2xl p-4 space-y-3">
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                        <div>
+                          <h4 className="text-xs font-bold uppercase tracking-wider text-white flex items-center gap-1.5">
+                            <Wrench className="w-3.5 h-3.5 text-sky-400" />
+                            Componentes Controlados Cumpridos ({revCvaCompIds.length}/{componentes.length})
+                          </h4>
+                          <p className="text-[11px] text-slate-400">
+                            Marque os componentes revisados/substituídos neste CVA.
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setRevCvaCompIds(componentes.map((c) => c.id))}
+                            className="text-[11px] font-semibold text-sky-400 hover:text-sky-300 cursor-pointer"
+                          >
+                            Selecionar todos
+                          </button>
+                          <span className="text-slate-600">•</span>
+                          <button
+                            type="button"
+                            onClick={() => setRevCvaCompIds([])}
+                            className="text-[11px] font-semibold text-slate-400 hover:text-slate-200 cursor-pointer"
+                          >
+                            Limpar
+                          </button>
+                        </div>
+                      </div>
+
+                      {componentes.length > 0 && (
+                        <input
+                          type="text"
+                          value={cvaCompSearch}
+                          onChange={(e) => setCvaCompSearch(e.target.value)}
+                          placeholder="Filtrar componente por nome, P/N ou S/N..."
+                          className="w-full bg-slate-900 border border-slate-700/80 rounded-xl px-3.5 py-2 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-500"
+                        />
+                      )}
+
+                      {componentes.length === 0 ? (
+                        <p className="text-xs text-slate-500 italic py-2">Nenhum componente cadastrado nesta aeronave.</p>
+                      ) : (
+                        <div className="max-h-60 overflow-y-auto space-y-1.5 pr-1">
+                          {componentes
+                            .filter((c) => {
+                              const q = cvaCompSearch.trim().toLowerCase();
+                              if (!q) return true;
+                              return (
+                                c.nome.toLowerCase().includes(q) ||
+                                (c.partNumber || '').toLowerCase().includes(q) ||
+                                (c.serialNumber || '').toLowerCase().includes(q)
+                              );
+                            })
+                            .map((comp) => {
+                              const al = calcularAlerta(comp, aeronave);
+                              const checked = revCvaCompIds.includes(comp.id);
+                              const sis = comp.sistema || 'celula';
+                              return (
+                                <label
+                                  key={comp.id}
+                                  className={`flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl border cursor-pointer transition-all ${
+                                    checked
+                                      ? 'bg-sky-500/15 border-sky-500/45 text-white'
+                                      : 'bg-slate-900/60 border-slate-800/80 text-slate-300 hover:border-slate-700'
+                                  }`}
+                                >
+                                  <div className="flex items-center gap-2.5 min-w-0">
+                                    <input
+                                      type="checkbox"
+                                      checked={checked}
+                                      onChange={() =>
+                                        setRevCvaCompIds((prev) =>
+                                          prev.includes(comp.id)
+                                            ? prev.filter((id) => id !== comp.id)
+                                            : [...prev, comp.id]
+                                        )
+                                      }
+                                      className="h-4 w-4 rounded border-slate-600 bg-slate-950 text-sky-500 focus:ring-sky-500"
+                                    />
+                                    <div className="min-w-0">
+                                      <div className="flex items-center gap-1.5 flex-wrap">
+                                        <span className="text-xs font-bold truncate">{comp.nome}</span>
+                                        <span
+                                          className={`text-[8px] px-1.5 py-0.5 rounded-full font-extrabold uppercase ${
+                                            sis === 'motor'
+                                              ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                                              : sis === 'helice'
+                                              ? 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
+                                              : 'bg-sky-500/15 text-sky-300 border border-sky-500/30'
+                                          }`}
+                                        >
+                                          {sis === 'celula' ? 'Célula' : sis === 'motor' ? 'Motor' : 'Hélice'}
+                                        </span>
+                                      </div>
+                                      <div className="text-[10px] text-slate-400 font-mono truncate">
+                                        P/N: {comp.partNumber || '-'} • S/N: {comp.serialNumber || '-'} • Últ.: {formatDataBR(al.dataUltima || comp.dataInstalacao)}
+                                      </div>
+                                    </div>
+                                  </div>
+                                  <span
+                                    className={`text-[9px] px-2 py-0.5 rounded-full font-extrabold uppercase flex-shrink-0 border ${
+                                      al.status === 'critico'
+                                        ? 'bg-red-500/15 text-red-300 border-red-500/35'
+                                        : al.status === 'atencao'
+                                        ? 'bg-amber-500/15 text-amber-300 border-amber-500/35'
+                                        : 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                                    }`}
+                                  >
+                                    {al.status === 'critico' ? 'Vencido / Crítico' : al.status === 'atencao' ? 'Atenção' : 'Regular'}
+                                  </span>
+                                </label>
+                              );
+                            })}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Seleção de Inspeções Periódicas */}
+                    <div className="bg-slate-950/60 border border-slate-800 rounded-2xl p-4 space-y-3">
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                        <div>
+                          <h4 className="text-xs font-bold uppercase tracking-wider text-white flex items-center gap-1.5">
+                            <ClipboardCheck className="w-3.5 h-3.5 text-emerald-400" />
+                            Inspeções Periódicas Cumpridas ({revCvaInspIds.length}/{inspecoes.length})
+                          </h4>
+                          <p className="text-[11px] text-slate-400">
+                            Marque as inspeções periódicas cumpridas nesta renovação de CVA.
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setRevCvaInspIds(inspecoes.map((i) => i.id))}
+                            className="text-[11px] font-semibold text-sky-400 hover:text-sky-300 cursor-pointer"
+                          >
+                            Selecionar todas
+                          </button>
+                          <span className="text-slate-600">•</span>
+                          <button
+                            type="button"
+                            onClick={() => setRevCvaInspIds([])}
+                            className="text-[11px] font-semibold text-slate-400 hover:text-slate-200 cursor-pointer"
+                          >
+                            Limpar
+                          </button>
+                        </div>
+                      </div>
+
+                      {inspecoes.length > 0 && (
+                        <input
+                          type="text"
+                          value={cvaInspSearch}
+                          onChange={(e) => setCvaInspSearch(e.target.value)}
+                          placeholder="Filtrar inspeção periódica por nome ou conteúdo..."
+                          className="w-full bg-slate-900 border border-slate-700/80 rounded-xl px-3.5 py-2 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-500"
+                        />
+                      )}
+
+                      {inspecoes.length === 0 ? (
+                        <p className="text-xs text-slate-500 italic py-2">Nenhuma inspeção periódica cadastrada nesta aeronave.</p>
+                      ) : (
+                        <div className="max-h-60 overflow-y-auto space-y-1.5 pr-1">
+                          {inspecoes
+                            .filter((insp) => {
+                              const q = cvaInspSearch.trim().toLowerCase();
+                              if (!q) return true;
+                              return (
+                                insp.nome.toLowerCase().includes(q) ||
+                                (insp.conteudo || '').toLowerCase().includes(q)
+                              );
+                            })
+                            .map((insp) => {
+                              const al = calcularAlertaInspecao(insp, aeronave);
+                              const checked = revCvaInspIds.includes(insp.id);
+                              const sis = insp.sistema || 'celula';
+                              return (
+                                <label
+                                  key={insp.id}
+                                  className={`flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl border cursor-pointer transition-all ${
+                                    checked
+                                      ? 'bg-emerald-500/15 border-emerald-500/45 text-white'
+                                      : 'bg-slate-900/60 border-slate-800/80 text-slate-300 hover:border-slate-700'
+                                  }`}
+                                >
+                                  <div className="flex items-center gap-2.5 min-w-0">
+                                    <input
+                                      type="checkbox"
+                                      checked={checked}
+                                      onChange={() =>
+                                        setRevCvaInspIds((prev) =>
+                                          prev.includes(insp.id)
+                                            ? prev.filter((id) => id !== insp.id)
+                                            : [...prev, insp.id]
+                                        )
+                                      }
+                                      className="h-4 w-4 rounded border-slate-600 bg-slate-950 text-emerald-500 focus:ring-emerald-500"
+                                    />
+                                    <div className="min-w-0">
+                                      <div className="flex items-center gap-1.5 flex-wrap">
+                                        <span className="text-xs font-bold truncate">{insp.nome}</span>
+                                        <span
+                                          className={`text-[8px] px-1.5 py-0.5 rounded-full font-extrabold uppercase ${
+                                            sis === 'motor'
+                                              ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                                              : 'bg-sky-500/15 text-sky-300 border border-sky-500/30'
+                                          }`}
+                                        >
+                                          {sis === 'motor' ? 'Motor' : 'Célula'}
+                                        </span>
+                                      </div>
+                                      <div className="text-[10px] text-slate-400 font-mono truncate">
+                                        Última: {formatDataBR(insp.dataRealizacao)} • {sis === 'motor' ? `Motor ${(insp.horasMotorNaInspecao || 0).toFixed(1)} hs` : `Célula ${(insp.horasCelulaNaInspecao || 0).toFixed(1)} hs`}
+                                      </div>
+                                    </div>
+                                  </div>
+                                  <span
+                                    className={`text-[9px] px-2 py-0.5 rounded-full font-extrabold uppercase flex-shrink-0 border ${
+                                      al.status === 'critico'
+                                        ? 'bg-red-500/15 text-red-300 border-red-500/35'
+                                        : al.status === 'atencao'
+                                        ? 'bg-amber-500/15 text-amber-300 border-amber-500/35'
+                                        : 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                                    }`}
+                                  >
+                                    {al.status === 'critico' ? 'Vencido / Crítico' : al.status === 'atencao' ? 'Atenção' : 'Regular'}
+                                  </span>
+                                </label>
+                              );
+                            })}
+                        </div>
+                      )}
+                    </div>
                   </div>
-                </div>
+                )}
 
                 <div>
-                  <label className="block text-xs font-semibold text-slate-400 mb-1.5">Laudo Descritivo / Serviços Executados *</label>
+                  <label className="block text-xs font-semibold text-slate-400 mb-1.5">
+                    {revTipo === 'cva' ? 'Observações / Detalhes da Renovação do CVA *' : 'Laudo Descritivo / Serviços Executados *'}
+                  </label>
                   <textarea
                     required
                     value={revDescricao}
                     onChange={(e) => setRevDescricao(e.target.value)}
-                    placeholder="Descreva detalhadamente o serviço realizado. Ex: Efetuado abertura do magneto, limpeza de platinados, aferição e re-torque com troca da gaxeta de vedação..."
+                    placeholder={
+                      revTipo === 'cva'
+                        ? 'Ex: Renovação de CVA realizada pela oficina X, O.S. nº..., cumprindo os itens e inspeções marcados.'
+                        : 'Descreva detalhadamente o serviço realizado. Ex: Efetuado abertura do magneto, limpeza de platinados, aferição e re-torque com troca da gaxeta de vedação...'
+                    }
                     rows={4}
                     className="w-full bg-slate-1000 border border-slate-700 rounded-xl px-4 py-3 text-sm focus:outline-none focus:border-sky-500 text-slate-100 placeholder-slate-605 transition-colors"
                   ></textarea>
                 </div>
 
                 <div className="space-y-1">
-                  <label className="block text-xs font-semibold text-slate-400 mb-1.5">Anexar Laudo Técnico ou Recibo de Peça (PDF ou Imagem)</label>
+                  <label className="block text-xs font-semibold text-slate-400 mb-1.5">
+                    {revTipo === 'cva'
+                      ? 'Anexar CVA / Ficha / Relatório de Cumprimento (PDF ou Imagem)'
+                      : 'Anexar Laudo Técnico ou Recibo de Peça (PDF ou Imagem)'}
+                  </label>
                   <div className="border border-dashed border-slate-700 rounded-xl p-5 bg-slate-950/20 text-center relative hover:bg-slate-950/40 transition-colors">
                     <input
                       type="file"
@@ -3660,40 +4058,61 @@ export default function AeronaveDetail({
                   </button>
                   <button
                     type="submit"
-                    className="px-6 py-3 text-xs font-bold text-white bg-sky-500 hover:bg-sky-600 rounded-xl transition-all cursor-pointer shadow-lg shadow-sky-500/10 active:scale-[0.98]"
+                    disabled={revSaving}
+                    className="px-6 py-3 text-xs font-bold text-white bg-sky-500 hover:bg-sky-600 disabled:opacity-50 rounded-xl transition-all cursor-pointer shadow-lg shadow-sky-500/10 active:scale-[0.98]"
                   >
-                    Salvar laudo de Revisão
+                    {revSaving
+                      ? 'Salvando...'
+                      : revTipo === 'cva'
+                      ? 'Registrar CVA & Atualizar Cumprimentos'
+                      : 'Salvar laudo de Revisão'}
                   </button>
                 </div>
               </form>
             </div>
           ) : (
             <div className="space-y-6">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div>
-                  <h3 className="text-base font-display font-bold text-white tracking-tight">Fichas de Revisão e Laudos das Peças</h3>
-                  <p className="text-xs text-slate-400">Registre revisões, vistorias (Preventivas/Corretivas) e anexe os laudos físicos assinados.</p>
+                  <h3 className="text-base font-display font-bold text-white tracking-tight">Revisões, Inspeções & CVA</h3>
+                  <p className="text-xs text-slate-400">Registre revisões, laudos e renovações de CVA atualizando automaticamente componentes e inspeções cumpridas.</p>
                 </div>
-                <button
-                  onClick={() => {
-                    setRevHoras(aeronave.horasTotais);
-                    setIsRevFormOpen(true);
-                  }}
-                  className="flex items-center gap-1.5 bg-sky-500 hover:bg-sky-600 text-white font-semibold px-3.5 py-2 rounded-xl text-xs transition-colors cursor-pointer shadow-md shadow-sky-500/10"
-                >
-                  <Plus className="w-4 h-4" />
-                  Registrar Revisão ou Laudo
-                </button>
+                {userRole !== 'oficina' && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => openNovaRevisao('cva')}
+                      className="flex items-center gap-1.5 bg-purple-500/20 hover:bg-purple-500/30 text-purple-200 border border-purple-500/40 font-semibold px-3.5 py-2 rounded-xl text-xs transition-colors cursor-pointer"
+                    >
+                      <ClipboardCheck className="w-4 h-4" />
+                      Lançar Renovação de CVA
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openNovaRevisao('periodica')}
+                      className="flex items-center gap-1.5 bg-sky-500 hover:bg-sky-600 text-white font-semibold px-3.5 py-2 rounded-xl text-xs transition-colors cursor-pointer shadow-md shadow-sky-500/10"
+                    >
+                      <Plus className="w-4 h-4" />
+                      Registrar Revisão ou Laudo
+                    </button>
+                  </div>
+                )}
               </div>
 
               {revisoes.length === 0 ? (
                 <div className="text-center py-16 border border-dashed border-slate-700/60 bg-slate-900/10 rounded-2xl p-8 text-slate-400 text-xs font-mono">
-                  Nenhum laudo ou revisão registrados. Clique no botão acima para adicionar a ficha técnica com anexo.
+                  Nenhum registro encontrado. Clique em "Lançar Renovação de CVA" ou "Registrar Revisão ou Laudo" acima.
                 </div>
               ) : (
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                   {revisoes.map((r) => {
                     const compAssociado = componentes.find(c => c.id === r.componenteId);
+                    const cvaComps = (r.componentesIds || [])
+                      .map((id) => componentes.find((c) => c.id === id))
+                      .filter(Boolean) as ComponenteControlado[];
+                    const cvaInsps = (r.inspecoesIds || [])
+                      .map((id) => inspecoes.find((i) => i.id === id))
+                      .filter(Boolean) as InspecaoPeriodica[];
                     return (
                       <div
                         key={r.id}
@@ -3703,53 +4122,124 @@ export default function AeronaveDetail({
                         <div className="space-y-3">
                           <div className="flex items-center justify-between">
                             <span className={`text-[9px] px-2 py-0.5 rounded-lg font-bold uppercase tracking-wider ${
-                              r.tipo === 'preventiva' ? 'bg-emerald-950/40 text-emerald-400 border border-emerald-800' : r.tipo === 'corretiva' ? 'bg-red-950/40 text-red-400 border border-red-800' : 'bg-sky-950/40 text-sky-400 border border-sky-800'
+                              r.tipo === 'cva'
+                                ? 'bg-purple-950/50 text-purple-300 border border-purple-700/70'
+                                : r.tipo === 'preventiva'
+                                ? 'bg-emerald-950/40 text-emerald-400 border border-emerald-800'
+                                : r.tipo === 'corretiva'
+                                ? 'bg-red-950/40 text-red-400 border border-red-800'
+                                : 'bg-sky-950/40 text-sky-400 border border-sky-800'
                             }`}>
-                              REVISÃO {r.tipo}
+                              {r.tipo === 'cva' ? 'RENOVAÇÃO DE CVA' : `REVISÃO ${r.tipo}`}
                             </span>
                             <span className="text-slate-400 text-[10px] font-mono">{formatDataBR(r.data)}</span>
                           </div>
 
                           <div className="text-xs">
-                            {compAssociado ? (
-                              <p className="font-extrabold text-white flex items-center gap-1.5">
-                                <Wrench className="w-3.5 h-3.5 text-sky-400 flex-shrink-0" />
-                                Componente: {compAssociado.nome}
-                              </p>
+                            {r.tipo === 'cva' ? (
+                              <>
+                                <p className="font-extrabold text-white flex items-center gap-1.5">
+                                  <ClipboardCheck className="w-3.5 h-3.5 text-purple-400 flex-shrink-0" />
+                                  Renovação de CVA ({cvaComps.length} comp. • {cvaInsps.length} insp.)
+                                </p>
+                                <p className="text-slate-500 text-[10px] mt-0.5 font-mono">
+                                  Célula: {r.horasNaRevisao.toFixed(1)} hs
+                                  {r.horasMotorNaRevisao !== undefined ? ` • Motor: ${r.horasMotorNaRevisao.toFixed(1)} hs` : ''}
+                                  {r.horasHeliceNaRevisao !== undefined ? ` • Hélice: ${r.horasHeliceNaRevisao.toFixed(1)} hs` : ''}
+                                </p>
+                              </>
+                            ) : compAssociado ? (
+                              <>
+                                <p className="font-extrabold text-white flex items-center gap-1.5">
+                                  <Wrench className="w-3.5 h-3.5 text-sky-400 flex-shrink-0" />
+                                  Componente: {compAssociado.nome}
+                                </p>
+                                <p className="text-slate-500 text-[10px] mt-0.5 font-mono">Efetuada aos {r.horasNaRevisao.toFixed(1)} hs voo</p>
+                              </>
                             ) : (
-                              <p className="font-extrabold text-white flex items-center gap-1.5">
-                                <ShieldAlert className="w-3.5 h-3.5 text-slate-400 flex-shrink-0" />
-                                Revisão Especial de Célula / Geral
-                              </p>
+                              <>
+                                <p className="font-extrabold text-white flex items-center gap-1.5">
+                                  <ShieldAlert className="w-3.5 h-3.5 text-slate-400 flex-shrink-0" />
+                                  Revisão Especial de Célula / Geral
+                                </p>
+                                <p className="text-slate-500 text-[10px] mt-0.5 font-mono">Efetuada aos {r.horasNaRevisao.toFixed(1)} hs voo</p>
+                              </>
                             )}
-                            <p className="text-slate-500 text-[10px] mt-0.5 font-mono">Efetuada aos {r.horasNaRevisao.toFixed(1)} hs voo</p>
                           </div>
+
+                          {r.tipo === 'cva' && (cvaComps.length > 0 || cvaInsps.length > 0) && (
+                            <div className="bg-slate-950/60 border border-slate-800/80 rounded-xl p-3 space-y-2 text-[11px]">
+                              {cvaComps.length > 0 && (
+                                <div>
+                                  <span className="block text-[9px] font-bold uppercase tracking-wider text-sky-400 mb-1">
+                                    Componentes Cumpridos ({cvaComps.length})
+                                  </span>
+                                  <div className="flex flex-wrap gap-1">
+                                    {cvaComps.map((c) => (
+                                      <span
+                                        key={c.id}
+                                        className="px-2 py-0.5 rounded-md bg-sky-500/10 text-sky-200 border border-sky-500/20 text-[10px]"
+                                      >
+                                        {c.nome}
+                                      </span>
+                                    ))}
+                                  </div>
+                                </div>
+                              )}
+                              {cvaInsps.length > 0 && (
+                                <div>
+                                  <span className="block text-[9px] font-bold uppercase tracking-wider text-emerald-400 mb-1">
+                                    Inspeções Cumpridas ({cvaInsps.length})
+                                  </span>
+                                  <div className="flex flex-wrap gap-1">
+                                    {cvaInsps.map((i) => (
+                                      <span
+                                        key={i.id}
+                                        className="px-2 py-0.5 rounded-md bg-emerald-500/10 text-emerald-200 border border-emerald-500/20 text-[10px]"
+                                      >
+                                        {i.nome}
+                                      </span>
+                                    ))}
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                          )}
 
                           <p className="text-xs text-slate-300 bg-slate-950/70 p-3 rounded-xl border border-slate-800/80 font-medium italic">
                             {r.descricao}
                           </p>
                         </div>
 
-                        <div className="border-t border-slate-800/60 mt-4 pt-3 flex items-center justify-between">
+                        <div className="border-t border-slate-800/60 mt-4 pt-3 flex items-center justify-between gap-2">
                           {r.nomeAnexo && r.dadosAnexo ? (
-                            <a
-                              href={r.dadosAnexo}
-                              download={r.nomeAnexo}
-                              className="inline-flex items-center gap-1.5 text-xs text-sky-400 font-bold hover:text-sky-350 transition-colors"
-                              title="Baixar Anexo"
-                            >
-                              <Paperclip className="w-3.5 h-3.5" />
-                              <span className="truncate max-w-[150px]">{r.nomeAnexo}</span>
-                              <Download className="w-3 h-3 text-sky-400 flex-shrink-0" />
-                            </a>
+                            <div className="flex items-center gap-2 min-w-0">
+                              <button
+                                type="button"
+                                onClick={() => setPdfPreview({ nome: r.nomeAnexo!, dados: r.dadosAnexo! })}
+                                className="inline-flex items-center gap-1.5 text-xs text-sky-400 font-bold hover:text-sky-300 transition-colors cursor-pointer min-w-0"
+                                title="Visualizar Anexo"
+                              >
+                                <Eye className="w-3.5 h-3.5 flex-shrink-0" />
+                                <span className="truncate max-w-[160px]">{r.nomeAnexo}</span>
+                              </button>
+                              <a
+                                href={r.dadosAnexo}
+                                download={r.nomeAnexo}
+                                className="p-1 text-slate-400 hover:text-sky-400 hover:bg-slate-800 rounded transition-colors flex-shrink-0"
+                                title="Baixar Anexo"
+                              >
+                                <Download className="w-3.5 h-3.5" />
+                              </a>
+                            </div>
                           ) : (
-                            <span className="text-[10px] text-slate-500 italic">Nenhum laudo digital anexado</span>
+                            <span className="text-[10px] text-slate-500 italic">Nenhum documento digital anexado</span>
                           )}
 
                           {userRole !== 'oficina' && (
                             <button
                               onClick={() => handleDeleteRevisao(r.id)}
-                              className="p-1.5 text-slate-400 hover:text-red-400 hover:bg-slate-800 rounded-lg transition-colors border-0"
+                              className="p-1.5 text-slate-400 hover:text-red-400 hover:bg-slate-800 rounded-lg transition-colors border-0 cursor-pointer"
                               title="Excluir Registro"
                             >
                               <Trash2 className="w-3.5 h-3.5" />

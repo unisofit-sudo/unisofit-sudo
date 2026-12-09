@@ -116,10 +116,14 @@ export interface RevisaoLaudo {
   id: string;
   aeronaveId: string;
   componenteId?: string; // Opcional, se for manutenção geral da aeronave
+  componentesIds?: string[]; // Múltiplos componentes cumpridos (ex: Renovação CVA)
+  inspecoesIds?: string[]; // Múltiplas inspeções periódicas cumpridas (ex: Renovação CVA)
   data: string; // YYYY-MM-DD
-  horasNaRevisao: number; // Horas acumuladas da aeronave na revisão
+  horasNaRevisao: number; // Horas acumuladas da aeronave (Célula) na revisão
+  horasMotorNaRevisao?: number; // Horas acumuladas do motor na revisão/CVA
+  horasHeliceNaRevisao?: number; // Horas acumuladas da hélice na revisão/CVA
   descricao: string;
-  tipo: 'preventiva' | 'corretiva' | 'periodica';
+  tipo: 'preventiva' | 'corretiva' | 'periodica' | 'cva';
   nomeAnexo?: string; // Nome do arquivo anexo (PDF, Imagem, etc.)
   dadosAnexo?: string; // Conteúdo do arquivo em formato Base64 para visualização ou download
   created_at?: string;

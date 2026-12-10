@@ -43,6 +43,31 @@ import {
 
 const MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024; // 50MB
 
+const isImageAnexo = (anexo: { nome: string; dados: string; isImage?: boolean }): boolean =>
+  Boolean(
+    anexo.isImage ||
+      anexo.dados.startsWith('data:image/') ||
+      /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(anexo.nome || '')
+  );
+
+const getAnexoDownloadUrl = (anexo: { dados: string }): string =>
+  anexo.dados.startsWith('/api/arquivo/')
+    ? `${anexo.dados}${anexo.dados.includes('?') ? '&' : '?'}download=1`
+    : anexo.dados;
+
+const serializeAnexosForSave = (list: AnexoComponente[]): AnexoComponente[] =>
+  list.map((a) => ({
+    nome: a.nome,
+    dados: a.dados.startsWith('data:') ? a.dados : '',
+    ...(typeof a.preserveIndex === 'number' ? { preserveIndex: a.preserveIndex } : {}),
+    ...(a.isImage ? { isImage: true } : {}),
+  }));
+
+const isSameAttachmentRef = (a: AnexoComponente, b: AnexoComponente): boolean =>
+  a.nome === b.nome &&
+  (a.dados === b.dados ||
+    (a.dados.startsWith('/api/arquivo/') && b.dados.startsWith('/api/arquivo/')));
+
 interface AeronaveDetailProps {
   aeronave: Aeronave;
   cliente: Cliente;
@@ -59,12 +84,12 @@ export default function AeronaveDetail({
   pilotoUser
 }: AeronaveDetailProps) {
   const isPilotOnly = userRole === 'piloto';
-  const [activeTab, setActiveTab] = useState<'mapa' | 'componentes' | 'inspecoes' | 'voos' | 'cadernetas' | 'laudos'>(
+  const [activeTab, setActiveTab] = useState<'mapa' | 'componentes' | 'inspecoes' | 'voos' | 'cadernetas' | 'laudos' | 'porte'>(
     isPilotOnly ? 'voos' : 'mapa'
   );
 
   useEffect(() => {
-    if (isPilotOnly && activeTab !== 'voos') {
+    if (isPilotOnly && activeTab !== 'voos' && activeTab !== 'porte') {
       setActiveTab('voos');
     }
   }, [isPilotOnly, activeTab]);
@@ -144,6 +169,7 @@ export default function AeronaveDetail({
   const [compMarca, setCompMarca] = useState('');
   const [compOficinaExecutante, setCompOficinaExecutante] = useState('');
   const [compCondicao, setCompCondicao] = useState<'novo' | 'overhaul'>('novo');
+  const [compPorteObrigatorio, setCompPorteObrigatorio] = useState(false);
 
   const getAeronaveHoursForSistema = (sistema: 'celula' | 'motor' | 'helice') => {
     if (sistema === 'motor') return aeronave.horasMotor || 0;
@@ -164,6 +190,7 @@ export default function AeronaveDetail({
   const [inspHorasCelula, setInspHorasCelula] = useState(aeronave.horasTotais);
   const [inspHorasMotor, setInspHorasMotor] = useState(aeronave.horasMotor || 0);
   const [inspOficinaExecutante, setInspOficinaExecutante] = useState('');
+  const [inspPorteObrigatorio, setInspPorteObrigatorio] = useState(false);
 
   // Formulário: Nova Revisão / Carga de Laudo / Renovação de CVA
   const [isRevFormOpen, setIsRevFormOpen] = useState(false);
@@ -309,6 +336,9 @@ export default function AeronaveDetail({
 
   const countCriticos = alertas.filter(a => a.status === 'critico').length;
   const countAtencao = alertas.filter(a => a.status === 'atencao').length;
+  const componentesPorteObrigatorio = componentes.filter((c) => Boolean(c.porteObrigatorio));
+  const inspecoesPorteObrigatorio = inspecoes.filter((i) => Boolean(i.porteObrigatorio));
+  const porteObrigatorioCount = componentesPorteObrigatorio.length + inspecoesPorteObrigatorio.length;
 
   // --- SUBMISSÃO DIÁRIO DE VOO ---
   const openNovoVoo = () => {
@@ -472,6 +502,8 @@ export default function AeronaveDetail({
         ? compDataInstalacao
         : (compUltimaRevisaoData || compDataInstalacao);
 
+    const serializedCompAttachments = serializeAnexosForSave(compAttachments);
+
     const compPayload = {
       id: compEditing?.id,
       aeronaveId: aeronave.id,
@@ -486,13 +518,14 @@ export default function AeronaveDetail({
       dataInstalacao: compDataInstalacao,
       ultimaRevisaoHoras: dbUltimaRevisaoHoras,
       ultimaRevisaoData: dbUltimaRevisaoData,
-      anexos: compAttachments,
-      nomeAnexo: compAttachments[0]?.nome || undefined,
-      dadosAnexo: compAttachments[0]?.dados || undefined,
+      anexos: serializedCompAttachments,
+      nomeAnexo: serializedCompAttachments[0]?.nome || undefined,
+      dadosAnexo: serializedCompAttachments[0]?.dados || undefined,
       marca: compMarca.trim() || undefined,
       condicao: compCondicao,
       oficinaExecutante: compOficinaExecutante.trim() || undefined,
-      sistema: compSistema
+      sistema: compSistema,
+      porteObrigatorio: compPorteObrigatorio
     };
 
     try {
@@ -541,6 +574,7 @@ export default function AeronaveDetail({
     setCompMarca(c.marca || '');
     setCompOficinaExecutante(c.oficinaExecutante || '');
     setCompCondicao(c.condicao || 'novo');
+    setCompPorteObrigatorio(Boolean(c.porteObrigatorio));
     setIsCompFormOpen(true);
   };
 
@@ -629,6 +663,7 @@ export default function AeronaveDetail({
     setCompMarca('');
     setCompOficinaExecutante('');
     setCompCondicao('novo');
+    setCompPorteObrigatorio(false);
     setIsCompFormOpen(true);
   };
 
@@ -645,6 +680,7 @@ export default function AeronaveDetail({
     setInspHorasCelula(aeronave.horasTotais);
     setInspHorasMotor(aeronave.horasMotor || 0);
     setInspOficinaExecutante('');
+    setInspPorteObrigatorio(false);
     setIsInspFormOpen(true);
   };
 
@@ -660,6 +696,7 @@ export default function AeronaveDetail({
     setInspHorasCelula(insp.horasCelulaNaInspecao || 0);
     setInspHorasMotor(insp.horasMotorNaInspecao || 0);
     setInspOficinaExecutante(insp.oficinaExecutante || '');
+    setInspPorteObrigatorio(Boolean(insp.porteObrigatorio));
     setIsInspFormOpen(true);
   };
 
@@ -679,7 +716,8 @@ export default function AeronaveDetail({
       dataRealizacao: inspDataRealizacao,
       horasCelulaNaInspecao: Number(inspHorasCelula || 0),
       horasMotorNaInspecao: inspSistema === 'motor' ? Number(inspHorasMotor || 0) : 0,
-      oficinaExecutante: inspOficinaExecutante.trim() || undefined
+      oficinaExecutante: inspOficinaExecutante.trim() || undefined,
+      porteObrigatorio: inspPorteObrigatorio
     };
 
     try {
@@ -796,7 +834,7 @@ export default function AeronaveDetail({
       fabricante: cadFabricante.trim(),
       modelo: cadModelo.trim(),
       numeroSerie: cadNumeroSerie.trim(),
-      anexos: cadAttachments,
+      anexos: serializeAnexosForSave(cadAttachments),
     };
 
     try {
@@ -1139,13 +1177,35 @@ export default function AeronaveDetail({
 
       {/* Tabs */}
       {isPilotOnly ? (
-        <div className="flex items-center justify-between bg-slate-900/40 border border-slate-700/40 px-4 py-3 rounded-2xl">
-          <div className="flex items-center gap-2.5 text-sky-400 text-xs font-bold uppercase tracking-wider">
-            <History className="w-4 h-4" />
-            <span>Diário de Bordo Digital ({voos.length} registros)</span>
+        <div className="flex flex-wrap items-center justify-between gap-3 bg-slate-900/40 border border-slate-700/40 px-3 py-2.5 rounded-2xl">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setActiveTab('voos')}
+              className={`flex items-center gap-2 px-4 py-2 text-xs font-semibold cursor-pointer transition-all rounded-xl ${
+                activeTab === 'voos'
+                  ? 'bg-sky-500/15 text-sky-400 border border-sky-500/30'
+                  : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/50 border border-transparent'
+              }`}
+            >
+              <History className="w-4 h-4" />
+              <span>Diário de Bordo ({voos.length})</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('porte')}
+              className={`flex items-center gap-2 px-4 py-2 text-xs font-semibold cursor-pointer transition-all rounded-xl ${
+                activeTab === 'porte'
+                  ? 'bg-amber-500/15 text-amber-300 border border-amber-500/35'
+                  : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/50 border border-transparent'
+              }`}
+            >
+              <FileText className="w-4 h-4" />
+              <span>Documentos de Porte Obrigatório ({porteObrigatorioCount})</span>
+            </button>
           </div>
           {pilotoUser?.nome && (
-            <span className="text-[11px] text-slate-400">
+            <span className="text-[11px] text-slate-400 px-2">
               Piloto: <strong className="text-slate-200">{pilotoUser.nome}</strong>
               {pilotoUser.canac ? ` • CANAC ${pilotoUser.canac}` : ''}
             </span>
@@ -1966,6 +2026,31 @@ export default function AeronaveDetail({
                    </div>
                 </div>
 
+                <label
+                  className={`flex items-start gap-3 p-4 rounded-xl border transition-all ${
+                    isCompReadOnly ? 'cursor-default' : 'cursor-pointer'
+                  } ${
+                    compPorteObrigatorio
+                      ? 'bg-amber-500/10 border-amber-500/40 text-amber-100'
+                      : 'bg-slate-950/40 border-slate-800 text-slate-300 hover:border-slate-700'
+                  }`}
+                >
+                  <input
+                    type="checkbox"
+                    checked={compPorteObrigatorio}
+                    onChange={(e) => setCompPorteObrigatorio(e.target.checked)}
+                    className="mt-0.5 h-4 w-4 rounded border-slate-600 bg-slate-900 text-amber-500 focus:ring-amber-500"
+                  />
+                  <div className="space-y-0.5">
+                    <span className="block text-xs font-bold text-white">
+                      Documento / Item de Porte Obrigatório a Bordo
+                    </span>
+                    <span className="block text-[11px] text-slate-400">
+                      Quando marcado, este componente e todos os PDFs anexados a ele ou às revisões/CVA vinculados ficam disponíveis para consulta do piloto junto ao Diário de Bordo.
+                    </span>
+                  </div>
+                </label>
+
                 <div className="space-y-2.5">
                   <label className="block text-xs font-semibold text-slate-400">
                     {isCompReadOnly
@@ -2017,7 +2102,7 @@ export default function AeronaveDetail({
                             ? [{ nome: r.nomeAnexo, dados: r.dadosAnexo }]
                             : [];
                         rFiles.forEach((rf, idx) => {
-                          const dupInComp = compAttachments.some((a) => a.nome === rf.nome && a.dados === rf.dados);
+                          const dupInComp = compAttachments.some((a) => isSameAttachmentRef(a, rf));
                           const dupInRev = revAnexos.some((a) => a.nome === rf.nome && a.dados === rf.dados);
                           if (!dupInComp && !dupInRev) {
                             revAnexos.push({
@@ -2058,7 +2143,7 @@ export default function AeronaveDetail({
                                 <Eye className="w-3.5 h-3.5" />
                               </button>
                               <a
-                                href={anexo.dados}
+                                href={getAnexoDownloadUrl(anexo)}
                                 download={anexo.nome}
                                 className="p-1 text-slate-400 hover:text-sky-400 rounded-md hover:bg-slate-800 transition-colors"
                                 title="Baixar arquivo"
@@ -2101,7 +2186,7 @@ export default function AeronaveDetail({
                                 <Eye className="w-3.5 h-3.5" />
                               </button>
                               <a
-                                href={anexo.dados}
+                                href={getAnexoDownloadUrl(anexo)}
                                 download={anexo.nome}
                                 className="p-1 text-slate-400 hover:text-sky-400 rounded-md hover:bg-slate-800 transition-colors"
                                 title="Baixar arquivo"
@@ -2415,6 +2500,11 @@ export default function AeronaveDetail({
                                             {c.sistema === 'celula' ? 'Célula' : c.sistema === 'motor' ? 'Motor' : 'Hélice'}
                                           </span>
                                         )}
+                                        {c.porteObrigatorio && (
+                                          <span className="text-[8px] px-1.5 py-0.5 rounded-full font-extrabold uppercase tracking-widest bg-amber-500/15 text-amber-300 border border-amber-500/35">
+                                            Porte Obrigatório
+                                          </span>
+                                        )}
                                         {(() => {
                                           const baseAnexos: AnexoComponente[] =
                                             c.anexos && c.anexos.length > 0
@@ -2436,7 +2526,7 @@ export default function AeronaveDetail({
                                                 : [];
                                             for (const rf of rFiles) {
                                               if (
-                                                !baseAnexos.some((a) => a.nome === rf.nome && a.dados === rf.dados) &&
+                                              !baseAnexos.some((a) => isSameAttachmentRef(a, rf)) &&
                                                 !extraRevFiles.some((a) => a.nome === rf.nome && a.dados === rf.dados)
                                               ) {
                                                 extraRevFiles.push(rf);
@@ -2759,6 +2849,31 @@ export default function AeronaveDetail({
                         </div>
                       )}
                     </div>
+
+                    <label
+                      className={`flex items-start gap-3 p-4 rounded-xl border transition-all ${
+                        isInspReadOnly ? 'cursor-default' : 'cursor-pointer'
+                      } ${
+                        inspPorteObrigatorio
+                          ? 'bg-amber-500/10 border-amber-500/40 text-amber-100'
+                          : 'bg-slate-950/40 border-slate-800 text-slate-300 hover:border-slate-700'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={inspPorteObrigatorio}
+                        onChange={(e) => setInspPorteObrigatorio(e.target.checked)}
+                        className="mt-0.5 h-4 w-4 rounded border-slate-600 bg-slate-900 text-amber-500 focus:ring-amber-500"
+                      />
+                      <div className="space-y-0.5">
+                        <span className="block text-xs font-bold text-white">
+                          Item / Documento de Porte Obrigatório a Bordo
+                        </span>
+                        <span className="block text-[11px] text-slate-400">
+                          Quando marcado, esta inspeção e os PDFs das revisões/CVA vinculados ficam disponíveis para consulta do piloto junto ao Diário de Bordo.
+                        </span>
+                      </div>
+                    </label>
                   </fieldset>
 
                   {inspEditing && (() => {
@@ -3043,6 +3158,11 @@ export default function AeronaveDetail({
                                         }`}>
                                           {insp.sistema === 'motor' ? 'Motor' : 'Célula'}
                                         </span>
+                                        {insp.porteObrigatorio && (
+                                          <span className="text-[8px] px-1.5 py-0.5 rounded-full font-extrabold uppercase tracking-widest bg-amber-500/15 text-amber-300 border border-amber-500/35">
+                                            Porte Obrigatório
+                                          </span>
+                                        )}
                                       </div>
                                       {insp.oficinaExecutante && (
                                         <div className="text-[10px] text-emerald-400 font-normal mt-1 pl-4">
@@ -3390,6 +3510,34 @@ export default function AeronaveDetail({
                 </div>
               )}
 
+              {isPilotOnly && (
+                <div className="flex flex-wrap items-center justify-between gap-3 bg-amber-500/10 border border-amber-500/30 rounded-2xl px-4 py-3">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="p-2 rounded-xl bg-amber-500/15 border border-amber-500/30 text-amber-300 flex-shrink-0">
+                      <FileText className="w-4 h-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <p className="text-xs font-bold text-amber-200">
+                        Documentos de Porte Obrigatório ({porteObrigatorioCount})
+                      </p>
+                      <p className="text-[11px] text-amber-200/75">
+                        {porteObrigatorioCount > 0
+                          ? 'Consulte a validade dos documentos obrigatórios a bordo e abra os PDFs relacionados.'
+                          : 'Nenhum componente ou inspeção marcado como porte obrigatório até o momento.'}
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('porte')}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border border-amber-500/40 text-xs font-bold cursor-pointer transition-colors flex-shrink-0"
+                  >
+                    <Eye className="w-3.5 h-3.5" />
+                    Abrir Documentos
+                  </button>
+                </div>
+              )}
+
               {voos.length === 0 ? (
                 <div className="text-center py-16 border border-dashed border-slate-700/60 bg-slate-900/10 rounded-2xl p-8 text-slate-400 text-xs font-mono">
                   Nenhum voo registrado no diário de bordo. Adicione registros para atualizar o tempo em serviço.
@@ -3493,6 +3641,329 @@ export default function AeronaveDetail({
               )}
             </div>
           )
+        )}
+
+        {/* --- TAB: DOCUMENTOS DE PORTE OBRIGATÓRIO (ACESSO DO PILOTO) --- */}
+        {!loading && activeTab === 'porte' && (
+          <div className="space-y-6">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h3 className="text-base font-display font-bold text-white tracking-tight flex items-center gap-2">
+                  <FileText className="w-5 h-5 text-amber-400" />
+                  Documentos & Itens de Porte Obrigatório
+                </h3>
+                <p className="text-xs text-slate-400">
+                  Verifique a situação dos documentos obrigatórios da aeronave {aeronave.matricula} e abra os PDFs anexados antes do voo.
+                </p>
+              </div>
+              {isPilotOnly && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveTab('voos');
+                    openNovoVoo();
+                  }}
+                  className="flex items-center gap-1.5 bg-sky-500 hover:bg-sky-600 text-white font-semibold px-3.5 py-2 rounded-xl text-xs transition-colors cursor-pointer shadow-md shadow-sky-500/10 w-fit"
+                >
+                  <Plus className="w-4 h-4" />
+                  Registrar Novo Voo
+                </button>
+              )}
+            </div>
+
+            {porteObrigatorioCount === 0 ? (
+              <div className="text-center py-16 border border-dashed border-slate-700/60 bg-slate-900/10 rounded-2xl p-8 text-slate-400 text-xs font-mono">
+                Nenhum componente ou inspeção marcado como Porte Obrigatório para esta aeronave.
+              </div>
+            ) : (
+              <div className="space-y-6">
+                {componentesPorteObrigatorio.length > 0 && (
+                  <div className="space-y-3">
+                    <h4 className="text-xs font-bold uppercase tracking-wider text-sky-400 flex items-center gap-2">
+                      <Wrench className="w-4 h-4" />
+                      Componentes / Documentos Controlados ({componentesPorteObrigatorio.length})
+                    </h4>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                      {componentesPorteObrigatorio.map((c) => {
+                        const alerta = calcularAlerta(c, aeronave);
+                        const baseFiles: AnexoComponente[] =
+                          c.anexos && c.anexos.length > 0
+                            ? c.anexos
+                            : c.nomeAnexo && c.dadosAnexo
+                            ? [{ nome: c.nomeAnexo, dados: c.dadosAnexo }]
+                            : [];
+                        const allFiles: Array<{ anexo: AnexoComponente; origem?: string }> = baseFiles.map((anexo) => ({
+                          anexo,
+                        }));
+
+                        for (const r of revisoes) {
+                          const isLinked =
+                            r.componenteId === c.id ||
+                            (Array.isArray(r.componentesIds) && r.componentesIds.includes(c.id));
+                          if (!isLinked) continue;
+                          const rFiles: AnexoComponente[] =
+                            r.anexos && r.anexos.length > 0
+                              ? r.anexos
+                              : r.nomeAnexo && r.dadosAnexo
+                              ? [{ nome: r.nomeAnexo, dados: r.dadosAnexo }]
+                              : [];
+                          for (const rf of rFiles) {
+                            const alreadyListed = allFiles.some((item) => isSameAttachmentRef(item.anexo, rf));
+                            if (!alreadyListed) {
+                              allFiles.push({
+                                anexo: rf,
+                                origem: `${r.tipo === 'cva' ? 'CVA' : 'Revisão'} ${formatDataBR(r.data)}`,
+                              });
+                            }
+                          }
+                        }
+
+                        return (
+                          <div
+                            key={`porte-comp-${c.id}`}
+                            className="bg-slate-900 border border-slate-700/65 rounded-2xl p-4.5 space-y-3 shadow-md"
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="space-y-1 min-w-0">
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  <span className="font-extrabold text-sm text-white">{c.nome}</span>
+                                  <span className="text-[9px] px-2 py-0.5 rounded-full font-bold uppercase bg-amber-500/15 text-amber-300 border border-amber-500/35">
+                                    Porte Obrigatório
+                                  </span>
+                                </div>
+                                <div className="text-[11px] text-slate-400 font-mono flex flex-wrap gap-x-3 gap-y-0.5">
+                                  <span>
+                                    Sistema:{' '}
+                                    <strong className="text-slate-200">
+                                      {c.sistema === 'motor' ? 'Motor' : c.sistema === 'helice' ? 'Hélice' : 'Célula'}
+                                    </strong>
+                                  </span>
+                                  {c.partNumber && <span>P/N: <strong className="text-slate-200">{c.partNumber}</strong></span>}
+                                  {c.serialNumber && <span>S/N: <strong className="text-slate-200">{c.serialNumber}</strong></span>}
+                                </div>
+                              </div>
+                              <span
+                                className={`text-[10px] font-extrabold uppercase px-2.5 py-1 rounded-lg border flex-shrink-0 ${
+                                  alerta.status === 'critico'
+                                    ? 'bg-red-500/15 text-red-300 border-red-500/35'
+                                    : alerta.status === 'atencao'
+                                    ? 'bg-amber-500/15 text-amber-300 border-amber-500/35'
+                                    : 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                                }`}
+                              >
+                                {alerta.status === 'critico' ? 'Vencido / Crítico' : alerta.status === 'atencao' ? 'Atenção' : 'Regular'}
+                              </span>
+                            </div>
+
+                            <div className="bg-slate-950/60 border border-slate-800/80 rounded-xl px-3 py-2 text-[11px] flex flex-wrap items-center justify-between gap-2 text-slate-300">
+                              <span>
+                                Último cumprimento:{' '}
+                                <strong className="text-white">
+                                  {formatDataBR(c.ultimaRevisaoData || c.dataInstalacao)}
+                                </strong>
+                                {c.oficinaExecutante ? ` • ${c.oficinaExecutante}` : ''}
+                              </span>
+                              {c.limiteDias > 0 && alerta.dataVencimento && (
+                                <span className="font-mono text-slate-400">
+                                  Validade: <strong className="text-slate-200">{formatDataBR(alerta.dataVencimento)}</strong>
+                                </span>
+                              )}
+                            </div>
+
+                            <div className="space-y-1.5">
+                              <span className="block text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                                Documentos PDF ({allFiles.length})
+                              </span>
+                              {allFiles.length === 0 ? (
+                                <p className="text-[11px] text-slate-500 italic">Nenhum PDF anexado a este item.</p>
+                              ) : (
+                                <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
+                                  {allFiles.map((item, idx) => (
+                                    <div
+                                      key={`porte-comp-${c.id}-file-${idx}`}
+                                      className="flex items-center justify-between gap-2 bg-slate-950/70 border border-slate-800 rounded-lg px-3 py-2 text-xs"
+                                    >
+                                      <div className="flex items-center gap-2 min-w-0">
+                                        <span className="text-[8px] font-extrabold uppercase px-1.5 py-0.5 rounded bg-red-500/15 text-red-300 border border-red-500/25 flex-shrink-0">
+                                          {isImageAnexo(item.anexo) ? 'IMG' : 'PDF'}
+                                        </span>
+                                        <span className="text-slate-200 truncate">{item.anexo.nome}</span>
+                                        {item.origem && (
+                                          <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/25 flex-shrink-0">
+                                            {item.origem}
+                                          </span>
+                                        )}
+                                      </div>
+                                      <div className="flex items-center gap-1.5 flex-shrink-0">
+                                        <button
+                                          type="button"
+                                          onClick={() => setPdfPreview(item.anexo)}
+                                          className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-sky-300 bg-sky-500/10 hover:bg-sky-500/20 border border-sky-500/25 rounded-lg transition-colors cursor-pointer"
+                                          title="Abrir documento"
+                                        >
+                                          <Eye className="w-3 h-3" />
+                                          Abrir
+                                        </button>
+                                        <a
+                                          href={getAnexoDownloadUrl(item.anexo)}
+                                          download={item.anexo.nome}
+                                          className="p-1.5 text-slate-400 hover:text-white hover:bg-slate-800 rounded-lg transition-colors"
+                                          title="Baixar documento"
+                                        >
+                                          <Download className="w-3.5 h-3.5" />
+                                        </a>
+                                      </div>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {inspecoesPorteObrigatorio.length > 0 && (
+                  <div className="space-y-3">
+                    <h4 className="text-xs font-bold uppercase tracking-wider text-emerald-400 flex items-center gap-2">
+                      <ClipboardCheck className="w-4 h-4" />
+                      Inspeções Periódicas ({inspecoesPorteObrigatorio.length})
+                    </h4>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                      {inspecoesPorteObrigatorio.map((insp) => {
+                        const alerta = calcularAlertaInspecao(insp, aeronave);
+                        const linkedFiles: Array<{ anexo: AnexoComponente; origem: string }> = [];
+
+                        for (const r of revisoes) {
+                          const isLinked =
+                            Array.isArray(r.inspecoesIds) && r.inspecoesIds.includes(insp.id);
+                          if (!isLinked) continue;
+                          const rFiles: AnexoComponente[] =
+                            r.anexos && r.anexos.length > 0
+                              ? r.anexos
+                              : r.nomeAnexo && r.dadosAnexo
+                              ? [{ nome: r.nomeAnexo, dados: r.dadosAnexo }]
+                              : [];
+                          for (const rf of rFiles) {
+                            const alreadyListed = linkedFiles.some((item) => isSameAttachmentRef(item.anexo, rf));
+                            if (!alreadyListed) {
+                              linkedFiles.push({
+                                anexo: rf,
+                                origem: `${r.tipo === 'cva' ? 'CVA' : 'Revisão'} ${formatDataBR(r.data)}`,
+                              });
+                            }
+                          }
+                        }
+
+                        return (
+                          <div
+                            key={`porte-insp-${insp.id}`}
+                            className="bg-slate-900 border border-slate-700/65 rounded-2xl p-4.5 space-y-3 shadow-md"
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="space-y-1 min-w-0">
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  <span className="font-extrabold text-sm text-white">{insp.nome}</span>
+                                  <span className="text-[9px] px-2 py-0.5 rounded-full font-bold uppercase bg-amber-500/15 text-amber-300 border border-amber-500/35">
+                                    Porte Obrigatório
+                                  </span>
+                                </div>
+                                <div className="text-[11px] text-slate-400 font-mono">
+                                  Sistema:{' '}
+                                  <strong className="text-slate-200">
+                                    {insp.sistema === 'motor' ? 'Motor' : 'Célula'}
+                                  </strong>
+                                </div>
+                              </div>
+                              <span
+                                className={`text-[10px] font-extrabold uppercase px-2.5 py-1 rounded-lg border flex-shrink-0 ${
+                                  alerta.status === 'critico'
+                                    ? 'bg-red-500/15 text-red-300 border-red-500/35'
+                                    : alerta.status === 'atencao'
+                                    ? 'bg-amber-500/15 text-amber-300 border-amber-500/35'
+                                    : 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                                }`}
+                              >
+                                {alerta.status === 'critico' ? 'Vencido / Crítico' : alerta.status === 'atencao' ? 'Atenção' : 'Regular'}
+                              </span>
+                            </div>
+
+                            {insp.conteudo && (
+                              <p className="text-xs text-slate-300 line-clamp-2">{insp.conteudo}</p>
+                            )}
+
+                            <div className="bg-slate-950/60 border border-slate-800/80 rounded-xl px-3 py-2 text-[11px] flex flex-wrap items-center justify-between gap-2 text-slate-300">
+                              <span>
+                                Última realização:{' '}
+                                <strong className="text-white">{formatDataBR(insp.dataRealizacao)}</strong>
+                                {insp.oficinaExecutante ? ` • ${insp.oficinaExecutante}` : ''}
+                              </span>
+                              {insp.limiteDias > 0 && alerta.dataVencimento && (
+                                <span className="font-mono text-slate-400">
+                                  Validade: <strong className="text-slate-200">{formatDataBR(alerta.dataVencimento)}</strong>
+                                </span>
+                              )}
+                            </div>
+
+                            <div className="space-y-1.5">
+                              <span className="block text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                                Documentos PDF Relacionados ({linkedFiles.length})
+                              </span>
+                              {linkedFiles.length === 0 ? (
+                                <p className="text-[11px] text-slate-500 italic">
+                                  Nenhum PDF vinculado via Revisão ou CVA ainda.
+                                </p>
+                              ) : (
+                                <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
+                                  {linkedFiles.map((item, idx) => (
+                                    <div
+                                      key={`porte-insp-${insp.id}-file-${idx}`}
+                                      className="flex items-center justify-between gap-2 bg-slate-950/70 border border-slate-800 rounded-lg px-3 py-2 text-xs"
+                                    >
+                                      <div className="flex items-center gap-2 min-w-0">
+                                        <span className="text-[8px] font-extrabold uppercase px-1.5 py-0.5 rounded bg-red-500/15 text-red-300 border border-red-500/25 flex-shrink-0">
+                                          {isImageAnexo(item.anexo) ? 'IMG' : 'PDF'}
+                                        </span>
+                                        <span className="text-slate-200 truncate">{item.anexo.nome}</span>
+                                        <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/25 flex-shrink-0">
+                                          {item.origem}
+                                        </span>
+                                      </div>
+                                      <div className="flex items-center gap-1.5 flex-shrink-0">
+                                        <button
+                                          type="button"
+                                          onClick={() => setPdfPreview(item.anexo)}
+                                          className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-sky-300 bg-sky-500/10 hover:bg-sky-500/20 border border-sky-500/25 rounded-lg transition-colors cursor-pointer"
+                                          title="Abrir documento"
+                                        >
+                                          <Eye className="w-3 h-3" />
+                                          Abrir
+                                        </button>
+                                        <a
+                                          href={getAnexoDownloadUrl(item.anexo)}
+                                          download={item.anexo.nome}
+                                          className="p-1.5 text-slate-400 hover:text-white hover:bg-slate-800 rounded-lg transition-colors"
+                                          title="Baixar documento"
+                                        >
+                                          <Download className="w-3.5 h-3.5" />
+                                        </a>
+                                      </div>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
         )}
 
         {/* --- TAB: CADERNETAS (CÉLULA, MOTOR, HÉLICE) --- */}
@@ -3672,7 +4143,7 @@ export default function AeronaveDetail({
                                   Abrir
                                 </button>
                                 <a
-                                  href={anexo.dados}
+                                  href={getAnexoDownloadUrl(anexo)}
                                   download={anexo.nome}
                                   className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-slate-300 bg-slate-800 hover:bg-slate-700 rounded-lg transition-colors"
                                   title="Baixar PDF"
@@ -3979,7 +4450,7 @@ export default function AeronaveDetail({
                                                 <Eye className="w-3.5 h-3.5" />
                                               </button>
                                               <a
-                                                href={anexo.dados}
+                                                href={getAnexoDownloadUrl(anexo)}
                                                 download={anexo.nome}
                                                 className="p-1 text-slate-300 hover:text-white hover:bg-slate-800 rounded transition-colors"
                                                 title="Baixar PDF"
@@ -4846,7 +5317,7 @@ export default function AeronaveDetail({
                                 >
                                   <div className="flex items-center gap-2 min-w-0">
                                     <span className="text-[8px] font-extrabold uppercase px-1.5 py-0.5 rounded bg-red-500/15 text-red-300 border border-red-500/25 flex-shrink-0">
-                                      {anexo.dados.startsWith('data:image/') ? 'IMG' : 'PDF'}
+                                      {isImageAnexo(anexo) ? 'IMG' : 'PDF'}
                                     </span>
                                     <span className="text-[11px] text-slate-200 truncate">{anexo.nome}</span>
                                   </div>
@@ -4860,7 +5331,7 @@ export default function AeronaveDetail({
                                       <Eye className="w-3.5 h-3.5" />
                                     </button>
                                     <a
-                                      href={anexo.dados}
+                                      href={getAnexoDownloadUrl(anexo)}
                                       download={anexo.nome}
                                       className="p-1 text-slate-400 hover:text-sky-400 hover:bg-slate-800 rounded transition-colors flex-shrink-0"
                                       title="Baixar Anexo"
@@ -4896,13 +5367,13 @@ export default function AeronaveDetail({
             <div className="flex items-center justify-between gap-3 px-5 py-3.5 border-b border-slate-800">
               <div className="flex items-center gap-2 min-w-0">
                 <span className="text-[9px] font-extrabold uppercase px-2 py-0.5 rounded bg-red-500/15 text-red-300 border border-red-500/25 flex-shrink-0">
-                  {pdfPreview.dados.startsWith('data:image/') ? 'IMG' : 'PDF'}
+                  {isImageAnexo(pdfPreview) ? 'IMG' : 'PDF'}
                 </span>
                 <span className="text-sm font-semibold text-white truncate">{pdfPreview.nome}</span>
               </div>
               <div className="flex items-center gap-2 flex-shrink-0">
                 <a
-                  href={pdfPreview.dados}
+                  href={getAnexoDownloadUrl(pdfPreview)}
                   download={pdfPreview.nome}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-sky-300 bg-sky-500/10 hover:bg-sky-500/20 border border-sky-500/25 rounded-lg transition-colors"
                 >
@@ -4920,7 +5391,7 @@ export default function AeronaveDetail({
               </div>
             </div>
             <div className="p-3 bg-slate-950 flex items-center justify-center">
-              {pdfPreview.dados.startsWith('data:image/') ? (
+              {isImageAnexo(pdfPreview) ? (
                 <img
                   src={pdfPreview.dados}
                   alt={pdfPreview.nome}

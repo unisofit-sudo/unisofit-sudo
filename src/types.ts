@@ -77,6 +77,8 @@ export interface HistoricoVoo {
 export interface AnexoComponente {
   nome: string;
   dados: string;
+  preserveIndex?: number;
+  isImage?: boolean;
 }
 
 export interface HistoricoCumprimento {
@@ -122,6 +124,7 @@ export interface ComponenteControlado {
   oficinaExecutante?: string; // Oficina executante do componente
   sistema?: 'celula' | 'motor' | 'helice'; // Associação com Célula, Motor ou Hélice
   historico?: HistoricoCumprimento[]; // Histórico de revisões / cumprimentos anteriores
+  porteObrigatorio?: boolean; // Indica se o componente/documento é de porte obrigatório a bordo
 
   created_at?: string;
 }
@@ -159,6 +162,7 @@ export interface InspecaoPeriodica {
   horasMotorNaInspecao?: number;
   oficinaExecutante?: string;
   historico?: HistoricoCumprimento[]; // Histórico de cumprimentos anteriores
+  porteObrigatorio?: boolean; // Indica se a inspeção/documento é de porte obrigatório a bordo
   created_at?: string;
 }
 

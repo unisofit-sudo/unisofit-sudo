@@ -44,7 +44,8 @@ import {
   getCadernetas,
   addCaderneta,
   updateCaderneta,
-  deleteCaderneta
+  deleteCaderneta,
+  getAnexoArquivo
 } from './src/server/db.js';
 
 async function startServer() {
@@ -473,6 +474,7 @@ async function startServer() {
       comp.horasInstalacaoMotor = comp.horasInstalacaoMotor !== undefined ? Number(comp.horasInstalacaoMotor || 0) : undefined;
       comp.horasInstalacaoHelice = comp.horasInstalacaoHelice !== undefined ? Number(comp.horasInstalacaoHelice || 0) : undefined;
       comp.ultimaRevisaoHoras = Number(comp.ultimaRevisaoHoras || 0);
+      comp.porteObrigatorio = Boolean(comp.porteObrigatorio);
       const created = await addComponente(comp);
       res.status(201).json(created);
     } catch (error: any) {
@@ -489,6 +491,7 @@ async function startServer() {
       comp.horasInstalacaoMotor = comp.horasInstalacaoMotor !== undefined ? Number(comp.horasInstalacaoMotor || 0) : undefined;
       comp.horasInstalacaoHelice = comp.horasInstalacaoHelice !== undefined ? Number(comp.horasInstalacaoHelice || 0) : undefined;
       comp.ultimaRevisaoHoras = Number(comp.ultimaRevisaoHoras || 0);
+      comp.porteObrigatorio = Boolean(comp.porteObrigatorio);
       const updated = await updateComponente(comp);
       res.json(updated);
     } catch (error: any) {
@@ -524,6 +527,7 @@ async function startServer() {
       insp.limiteDias = Number(insp.limiteDias || 0);
       insp.horasCelulaNaInspecao = Number(insp.horasCelulaNaInspecao || 0);
       insp.horasMotorNaInspecao = insp.sistema === 'motor' ? Number(insp.horasMotorNaInspecao || 0) : 0;
+      insp.porteObrigatorio = Boolean(insp.porteObrigatorio);
       const created = await addInspecaoPeriodica(insp);
       res.status(201).json(created);
     } catch (error: any) {
@@ -538,6 +542,7 @@ async function startServer() {
       insp.limiteDias = Number(insp.limiteDias || 0);
       insp.horasCelulaNaInspecao = Number(insp.horasCelulaNaInspecao || 0);
       insp.horasMotorNaInspecao = insp.sistema === 'motor' ? Number(insp.horasMotorNaInspecao || 0) : 0;
+      insp.porteObrigatorio = Boolean(insp.porteObrigatorio);
       const updated = await updateInspecaoPeriodica(insp);
       res.json(updated);
     } catch (error: any) {
@@ -680,6 +685,37 @@ async function startServer() {
       res.json({ success: true });
     } catch (error: any) {
       res.status(500).json({ error: error.message });
+    }
+  });
+
+  // --- DOWNLOAD / VISUALIZAÇÃO SOB DEMANDA DE ANEXOS (PDFs e Imagens) ---
+  app.get('/api/arquivo/:tabela/:id/:index', async (req, res) => {
+    try {
+      const { tabela, id, index } = req.params;
+      if (tabela !== 'componentes' && tabela !== 'revisoes' && tabela !== 'cadernetas') {
+        return res.status(400).json({ error: 'Tabela de arquivo inválida.' });
+      }
+      const idx = parseInt(index, 10);
+      if (Number.isNaN(idx) || idx < 0) {
+        return res.status(400).json({ error: 'Índice de arquivo inválido.' });
+      }
+      const file = await getAnexoArquivo(tabela, id, idx);
+      if (!file) {
+        return res.status(404).json({ error: 'Arquivo não encontrado.' });
+      }
+      const isDownload = req.query.download === '1' || req.query.download === 'true';
+      const safeAsciiName = file.nome.replace(/[^\w.\-() ]+/g, '_');
+      const encodedName = encodeURIComponent(file.nome);
+      res.setHeader('Content-Type', file.mimeType);
+      res.setHeader('Content-Length', String(file.buffer.length));
+      res.setHeader(
+        'Content-Disposition',
+        `${isDownload ? 'attachment' : 'inline'}; filename="${safeAsciiName}"; filename*=UTF-8''${encodedName}`
+      );
+      res.setHeader('Cache-Control', 'private, max-age=3600');
+      res.send(file.buffer);
+    } catch (error: any) {
+      res.status(500).json({ error: error.message || 'Erro ao carregar arquivo.' });
     }
   });
 

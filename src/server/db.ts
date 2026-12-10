@@ -51,7 +51,7 @@ function setupPool(customUrl?: string) {
     pool = new Pool({
       ...config,
       max: 15,
-      idleTimeoutMillis: 30005,
+      idleTimeoutMillis: 15000,
       connectionTimeoutMillis: 30000,
       keepAlive: true,
       keepAliveInitialDelayMillis: 10000,
@@ -137,6 +137,94 @@ function checkPool(): Pool {
     throw new Error(dbConnectionError || 'O pool de conexão ao banco de dados não foi inicializado.');
   }
   return pool;
+}
+
+function isTransientDbError(err: any): boolean {
+  const msg = String(err?.message || err || '').toLowerCase();
+  const code = String(err?.code || '').toUpperCase();
+  return (
+    msg.includes('connection terminated unexpectedly') ||
+    msg.includes('connection terminated') ||
+    msg.includes('client has encountered a connection error') ||
+    msg.includes('query read timeout') ||
+    msg.includes('socket hang up') ||
+    msg.includes('econnreset') ||
+    msg.includes('etimedout') ||
+    msg.includes('epipe') ||
+    msg.includes('terminating connection due to administrator command') ||
+    code === 'ECONNRESET' ||
+    code === 'ETIMEDOUT' ||
+    code === 'EPIPE' ||
+    code === '57P01' ||
+    code === '57P02' ||
+    code === '57P03'
+  );
+}
+
+async function queryWithRetry<T>(fn: () => Promise<T>, retries = 2): Promise<T> {
+  let lastErr: any;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      return await fn();
+    } catch (err: any) {
+      lastErr = err;
+      if (attempt < retries && isTransientDbError(err)) {
+        await new Promise((r) => setTimeout(r, 250 * (attempt + 1)));
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr;
+}
+
+type TabelaComAnexo = 'componentes' | 'revisoes' | 'cadernetas';
+
+interface AnexoMetaItem {
+  nome: string;
+  isImage?: boolean;
+}
+
+function isAnexoImageData(nome: string, dados?: string, isImageFlag?: boolean): boolean {
+  if (isImageFlag) return true;
+  if (dados && dados.startsWith('data:image/')) return true;
+  return /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(nome || '');
+}
+
+function buildAnexosMeta(list: AnexoComponente[]): AnexoMetaItem[] {
+  return list.map((a) => {
+    const img = isAnexoImageData(a.nome, a.dados, a.isImage);
+    return img ? { nome: a.nome, isImage: true } : { nome: a.nome };
+  });
+}
+
+function parseAnexosMeta(raw: any): AnexoMetaItem[] | null {
+  if (raw === null || raw === undefined) return null;
+  try {
+    const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((item: any) => item && item.nome)
+      .map((item: any) => ({
+        nome: String(item.nome),
+        ...(item.isImage ? { isImage: true } : {}),
+      }));
+  } catch {
+    return [];
+  }
+}
+
+function buildLightAnexos(
+  tabela: TabelaComAnexo,
+  id: string,
+  metaList: AnexoMetaItem[]
+): AnexoComponente[] {
+  return metaList.map((m, idx) => ({
+    nome: m.nome,
+    dados: `/api/arquivo/${tabela}/${encodeURIComponent(id)}/${idx}`,
+    preserveIndex: idx,
+    ...(m.isImage ? { isImage: true } : {}),
+  }));
 }
 
 // Inicializa tabelas no PostgreSQL
@@ -259,6 +347,7 @@ export async function initDb() {
         ALTER TABLE componentes ADD COLUMN IF NOT EXISTS nome_anexo VARCHAR(255);
         ALTER TABLE componentes ADD COLUMN IF NOT EXISTS dados_anexo TEXT;
         ALTER TABLE componentes ADD COLUMN IF NOT EXISTS anexos TEXT;
+        ALTER TABLE componentes ADD COLUMN IF NOT EXISTS anexos_meta TEXT;
         ALTER TABLE componentes ADD COLUMN IF NOT EXISTS marca VARCHAR(255);
         ALTER TABLE componentes ADD COLUMN IF NOT EXISTS condicao VARCHAR(50);
         ALTER TABLE componentes ADD COLUMN IF NOT EXISTS oficina_executante VARCHAR(255);
@@ -266,6 +355,7 @@ export async function initDb() {
         ALTER TABLE componentes ADD COLUMN IF NOT EXISTS horas_instalacao_motor DOUBLE PRECISION DEFAULT 0;
         ALTER TABLE componentes ADD COLUMN IF NOT EXISTS horas_instalacao_helice DOUBLE PRECISION DEFAULT 0;
         ALTER TABLE componentes ADD COLUMN IF NOT EXISTS historico TEXT;
+        ALTER TABLE componentes ADD COLUMN IF NOT EXISTS porte_obrigatorio BOOLEAN DEFAULT FALSE;
         
         -- Inicializa dados de migração para novos campos
         UPDATE componentes SET horas_instalacao_motor = horas_instalacao WHERE sistema = 'motor' AND (horas_instalacao_motor IS NULL OR horas_instalacao_motor = 0);
@@ -298,6 +388,7 @@ export async function initDb() {
         ALTER TABLE revisoes ADD COLUMN IF NOT EXISTS horas_helice_na_revisao DOUBLE PRECISION DEFAULT 0;
         ALTER TABLE revisoes ADD COLUMN IF NOT EXISTS oficina_executante VARCHAR(255);
         ALTER TABLE revisoes ADD COLUMN IF NOT EXISTS anexos TEXT;
+        ALTER TABLE revisoes ADD COLUMN IF NOT EXISTS anexos_meta TEXT;
 
         CREATE TABLE IF NOT EXISTS usuarios_oficina (
           id VARCHAR(100) PRIMARY KEY,
@@ -346,6 +437,7 @@ export async function initDb() {
         );
 
         ALTER TABLE inspecoes_periodicas ADD COLUMN IF NOT EXISTS historico TEXT;
+        ALTER TABLE inspecoes_periodicas ADD COLUMN IF NOT EXISTS porte_obrigatorio BOOLEAN DEFAULT FALSE;
 
         CREATE TABLE IF NOT EXISTS cadernetas (
           id VARCHAR(100) PRIMARY KEY,
@@ -356,9 +448,12 @@ export async function initDb() {
           modelo VARCHAR(255),
           numero_serie VARCHAR(100),
           anexos TEXT,
+          anexos_meta TEXT,
           created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
           CONSTRAINT fk_aeronave_cad FOREIGN KEY (aeronave_id) REFERENCES aeronaves(id) ON DELETE CASCADE
         );
+
+        ALTER TABLE cadernetas ADD COLUMN IF NOT EXISTS anexos_meta TEXT;
 
         -- Executa migrações automáticas de dados dos componentes para representação direta
         -- 1. Para componentes com revisões registradas (onde ultima_revisao_horas > horas_instalacao)
@@ -378,6 +473,7 @@ export async function initDb() {
       `);
       console.log('Tabelas PostgreSQL inicializadas com sucesso e migração de componentes finalizada.');
       dbConnectionError = null; // Limpa qualquer erro anterior de conexão
+      void backfillAllAnexosMeta();
     } catch (err: any) {
       dbConnectionError = 'Falha ao inicializar tabelas no PostgreSQL: ' + (err?.message || String(err));
       console.error(dbConnectionError, err);
@@ -391,7 +487,7 @@ export async function initDb() {
 export async function getClientes(): Promise<Cliente[]> {
   try {
     const p = checkPool();
-    const res = await p.query('SELECT * FROM clientes ORDER BY nome ASC');
+    const res = await queryWithRetry(() => p.query('SELECT * FROM clientes ORDER BY nome ASC'));
     return res.rows.map(row => ({
       id: row.id,
       nome: row.nome,
@@ -461,7 +557,7 @@ export async function getAeronaves(clienteId?: string): Promise<Aeronave[]> {
       params.push(clienteId);
     }
     query += ' ORDER BY matricula ASC';
-    const res = await p.query(query, params);
+    const res = await queryWithRetry(() => p.query(query, params));
     return res.rows.map(row => ({
       id: row.id,
       matricula: row.matricula,
@@ -483,7 +579,7 @@ export async function getAeronaves(clienteId?: string): Promise<Aeronave[]> {
 export async function getAeronaveById(id: string): Promise<Aeronave | null> {
   try {
     const p = checkPool();
-    const res = await p.query('SELECT * FROM aeronaves WHERE id = $1', [id]);
+    const res = await queryWithRetry(() => p.query('SELECT * FROM aeronaves WHERE id = $1', [id]));
     if (res.rows.length === 0) return null;
     const row = res.rows[0];
     return {
@@ -555,7 +651,7 @@ export async function getHistoricoVoos(aeronaveId?: string): Promise<HistoricoVo
       params.push(aeronaveId);
     }
     query += ' ORDER BY data DESC, created_at DESC';
-    const res = await p.query(query, params);
+    const res = await queryWithRetry(() => p.query(query, params));
     return res.rows.map(row => ({
       id: row.id,
       aeronaveId: row.aeronave_id,
@@ -718,6 +814,179 @@ function appendHistoricoEntry(
   });
 }
 
+// HELPERS DE METADADOS E STREAMING DE ANEXOS
+let backfillRunning = false;
+
+async function ensureRowAnexosMeta(
+  queryRunner: { query: (sql: string, params?: any[]) => Promise<any> },
+  tabela: TabelaComAnexo,
+  id: string
+): Promise<AnexoMetaItem[]> {
+  const selectSql =
+    tabela === 'cadernetas'
+      ? 'SELECT anexos FROM cadernetas WHERE id = $1'
+      : `SELECT nome_anexo, CASE WHEN anexos IS NULL THEN dados_anexo ELSE NULL END AS dados_anexo, anexos FROM ${tabela} WHERE id = $1`;
+  const res = await queryWithRetry(() => queryRunner.query(selectSql, [id]));
+  if (res.rows.length === 0) return [];
+  const r = res.rows[0];
+  const parsed =
+    tabela === 'cadernetas'
+      ? parseAnexosArray(r.anexos)
+      : parseAnexosArray(r.anexos, r.nome_anexo, r.dados_anexo);
+  const meta = buildAnexosMeta(parsed);
+  await queryWithRetry(() =>
+    queryRunner.query(`UPDATE ${tabela} SET anexos_meta = $1 WHERE id = $2`, [
+      JSON.stringify(meta),
+      id,
+    ])
+  );
+  return meta;
+}
+
+async function backfillTableAnexosMeta(tabela: TabelaComAnexo): Promise<void> {
+  if (!pool) return;
+  const p = pool;
+  const idsRes = await queryWithRetry(() =>
+    p.query(`SELECT id FROM ${tabela} WHERE anexos_meta IS NULL`)
+  );
+  for (const row of idsRes.rows) {
+    try {
+      await ensureRowAnexosMeta(p, tabela, row.id);
+    } catch (err: any) {
+      console.warn(`Aviso no backfill anexos_meta (${tabela}/${row.id}):`, err?.message || err);
+    }
+  }
+}
+
+async function backfillAllAnexosMeta(): Promise<void> {
+  if (backfillRunning || !pool) return;
+  backfillRunning = true;
+  try {
+    await backfillTableAnexosMeta('revisoes');
+    await backfillTableAnexosMeta('componentes');
+    await backfillTableAnexosMeta('cadernetas');
+  } catch (err: any) {
+    console.warn('Aviso no backfill geral de anexos_meta:', err?.message || err);
+  } finally {
+    backfillRunning = false;
+  }
+}
+
+async function resolveAnexosForSave(
+  queryRunner: { query: (sql: string, params?: any[]) => Promise<any> },
+  tabela: TabelaComAnexo,
+  id: string | undefined,
+  incomingAnexos: AnexoComponente[] | undefined,
+  legacyNome?: string,
+  legacyDados?: string
+): Promise<AnexoComponente[]> {
+  const rawList: AnexoComponente[] = Array.isArray(incomingAnexos)
+    ? incomingAnexos.filter((a) => a && a.nome)
+    : legacyNome && legacyDados
+    ? [{ nome: legacyNome, dados: legacyDados }]
+    : [];
+
+  if (rawList.length === 0) return [];
+
+  const needsDbLookup = Boolean(
+    id &&
+      rawList.some(
+        (a) =>
+          (!a.dados || !a.dados.startsWith('data:')) &&
+          (typeof a.preserveIndex === 'number' || (a.dados && a.dados.startsWith('/api/arquivo/')))
+      )
+  );
+
+  let existingList: AnexoComponente[] = [];
+  if (needsDbLookup && id) {
+    const sql =
+      tabela === 'cadernetas'
+        ? 'SELECT anexos FROM cadernetas WHERE id = $1'
+        : `SELECT nome_anexo, CASE WHEN anexos IS NULL THEN dados_anexo ELSE NULL END AS dados_anexo, anexos FROM ${tabela} WHERE id = $1`;
+    const res = await queryWithRetry(() => queryRunner.query(sql, [id]));
+    if (res.rows.length > 0) {
+      const r = res.rows[0];
+      existingList =
+        tabela === 'cadernetas'
+          ? parseAnexosArray(r.anexos)
+          : parseAnexosArray(r.anexos, r.nome_anexo, r.dados_anexo);
+    }
+  }
+
+  const resolved: AnexoComponente[] = [];
+  for (const item of rawList) {
+    if (item.dados && item.dados.startsWith('data:')) {
+      resolved.push({ nome: String(item.nome), dados: String(item.dados) });
+      continue;
+    }
+
+    let idx: number | null = typeof item.preserveIndex === 'number' ? item.preserveIndex : null;
+    if (idx === null && item.dados && item.dados.startsWith('/api/arquivo/')) {
+      const m = /\/(\d+)$/.exec(item.dados);
+      if (m) idx = parseInt(m[1], 10);
+    }
+
+    if (idx !== null && existingList[idx]) {
+      resolved.push({
+        nome: String(item.nome || existingList[idx].nome),
+        dados: existingList[idx].dados,
+      });
+    } else if (item.dados && !item.dados.startsWith('/api/arquivo/')) {
+      resolved.push({ nome: String(item.nome), dados: String(item.dados) });
+    }
+  }
+  return resolved;
+}
+
+function inferMimeFromName(nome: string): string {
+  const lower = (nome || '').toLowerCase();
+  if (lower.endsWith('.pdf')) return 'application/pdf';
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.gif')) return 'image/gif';
+  if (lower.endsWith('.svg')) return 'image/svg+xml';
+  return 'application/octet-stream';
+}
+
+export async function getAnexoArquivo(
+  tabela: TabelaComAnexo,
+  id: string,
+  index: number
+): Promise<{ nome: string; mimeType: string; buffer: Buffer } | null> {
+  const p = checkPool();
+  const sql =
+    tabela === 'cadernetas'
+      ? 'SELECT anexos FROM cadernetas WHERE id = $1'
+      : `SELECT nome_anexo, CASE WHEN anexos IS NULL THEN dados_anexo ELSE NULL END AS dados_anexo, anexos FROM ${tabela} WHERE id = $1`;
+
+  const res = await queryWithRetry(() => p.query(sql, [id]));
+  if (res.rows.length === 0) return null;
+  const row = res.rows[0];
+  const list =
+    tabela === 'cadernetas'
+      ? parseAnexosArray(row.anexos)
+      : parseAnexosArray(row.anexos, row.nome_anexo, row.dados_anexo);
+
+  const item = list[index];
+  if (!item || !item.dados) return null;
+
+  const dataUriMatch = /^data:([^;,]+)?(?:;[^,]*)?;base64,(.*)$/s.exec(item.dados);
+  if (dataUriMatch) {
+    const rawMime = (dataUriMatch[1] || '').trim();
+    const mimeType =
+      rawMime && rawMime !== 'application/octet-stream' ? rawMime : inferMimeFromName(item.nome);
+    const buffer = Buffer.from(dataUriMatch[2], 'base64');
+    return { nome: item.nome, mimeType, buffer };
+  }
+
+  return {
+    nome: item.nome,
+    mimeType: inferMimeFromName(item.nome),
+    buffer: Buffer.from(item.dados, 'base64'),
+  };
+}
+
 // COMPONENTES CONTROLADOS
 export async function getComponentes(aeronaveId?: string): Promise<ComponenteControlado[]> {
   try {
@@ -725,33 +994,25 @@ export async function getComponentes(aeronaveId?: string): Promise<ComponenteCon
     let query = `SELECT id, aeronave_id, nome, part_number, serial_number, limite_horas, limite_dias,
       horas_instalacao, horas_instalacao_motor, horas_instalacao_helice, data_instalacao,
       ultima_revisao_horas, ultima_revisao_data, nome_anexo,
-      CASE WHEN anexos IS NULL THEN dados_anexo ELSE NULL END AS dados_anexo,
-      anexos, marca, condicao, oficina_executante, sistema, historico, created_at
+      anexos_meta, marca, condicao, oficina_executante, sistema, historico, porte_obrigatorio, created_at
       FROM componentes`;
-    const params = [];
+    const params: any[] = [];
     if (aeronaveId) {
       query += ' WHERE aeronave_id = $1';
       params.push(aeronaveId);
     }
     query += ' ORDER BY nome ASC';
-    const res = await p.query(query, params);
-    return res.rows.map(row => {
-      let anexosList: { nome: string; dados: string }[] = [];
-      if (row.anexos) {
-        try {
-          const parsed = typeof row.anexos === 'string' ? JSON.parse(row.anexos) : row.anexos;
-          if (Array.isArray(parsed)) {
-            anexosList = parsed.filter((a: any) => a && a.nome && a.dados);
-          }
-        } catch {
-          anexosList = [];
-        }
-      }
-      if (anexosList.length === 0 && row.nome_anexo && row.dados_anexo) {
-        anexosList = [{ nome: row.nome_anexo, dados: row.dados_anexo }];
-      }
+    const res = await queryWithRetry(() => p.query(query, params));
 
-      return {
+    const results: ComponenteControlado[] = [];
+    for (const row of res.rows) {
+      let meta = parseAnexosMeta(row.anexos_meta);
+      if (meta === null) {
+        meta = await ensureRowAnexosMeta(p, 'componentes', row.id);
+      }
+      const anexosList = buildLightAnexos('componentes', row.id, meta);
+
+      results.push({
         id: row.id,
         aeronaveId: row.aeronave_id,
         nome: row.nome,
@@ -765,17 +1026,19 @@ export async function getComponentes(aeronaveId?: string): Promise<ComponenteCon
         dataInstalacao: row.data_instalacao,
         ultimaRevisaoHoras: Number(row.ultima_revisao_horas),
         ultimaRevisaoData: row.ultima_revisao_data,
-        nomeAnexo: anexosList.length > 0 ? undefined : (row.nome_anexo || undefined),
-        dadosAnexo: anexosList.length > 0 ? undefined : (row.dados_anexo || undefined),
+        nomeAnexo: undefined,
+        dadosAnexo: undefined,
         anexos: anexosList,
         marca: row.marca || undefined,
         condicao: (row.condicao as 'novo' | 'overhaul') || undefined,
         oficinaExecutante: row.oficina_executante || undefined,
         sistema: (row.sistema as 'celula' | 'motor' | 'helice') || 'celula',
         historico: parseHistoricoArray(row.historico),
+        porteObrigatorio: Boolean(row.porte_obrigatorio),
         created_at: row.created_at
-      };
-    });
+      });
+    }
+    return results;
   } catch (err: any) {
     setDbConnectionError('Erro na consulta de componentes: ' + err.message);
     throw err;
@@ -785,27 +1048,31 @@ export async function getComponentes(aeronaveId?: string): Promise<ComponenteCon
 export async function addComponente(comp: ComponenteControlado): Promise<ComponenteControlado> {
   try {
     const p = checkPool();
-    const { id, aeronaveId, nome, partNumber, serialNumber, limiteHoras, limiteDias, horasInstalacao, horasInstalacaoMotor, horasInstalacaoHelice, dataInstalacao, ultimaRevisaoHoras, ultimaRevisaoData, nomeAnexo, dadosAnexo, anexos, marca, condicao, oficinaExecutante, sistema, historico } = comp;
+    const { id, aeronaveId, nome, partNumber, serialNumber, limiteHoras, limiteDias, horasInstalacao, horasInstalacaoMotor, horasInstalacaoHelice, dataInstalacao, ultimaRevisaoHoras, ultimaRevisaoData, nomeAnexo, dadosAnexo, anexos, marca, condicao, oficinaExecutante, sistema, historico, porteObrigatorio } = comp;
     const anexosList = Array.isArray(anexos)
-      ? anexos.filter(a => a && a.nome && a.dados)
+      ? anexos.filter(a => a && a.nome && a.dados && a.dados.startsWith('data:'))
       : (nomeAnexo && dadosAnexo ? [{ nome: nomeAnexo, dados: dadosAnexo }] : []);
     const primaryNome = anexosList[0]?.nome || null;
     const primaryDados = anexosList[0]?.dados || null;
     const anexosJson = anexosList.length > 0 ? JSON.stringify(anexosList) : null;
+    const anexosMeta = buildAnexosMeta(anexosList);
+    const anexosMetaJson = JSON.stringify(anexosMeta);
     const historicoList = parseHistoricoArray(historico);
     const historicoJson = historicoList.length > 0 ? JSON.stringify(historicoList) : null;
+    const isPorteObrigatorio = Boolean(porteObrigatorio);
 
     await p.query(
-      `INSERT INTO componentes (id, aeronave_id, nome, part_number, serial_number, limite_horas, limite_dias, horas_instalacao, horas_instalacao_motor, horas_instalacao_helice, data_instalacao, ultima_revisao_horas, ultima_revisao_data, nome_anexo, dados_anexo, anexos, marca, condicao, oficina_executante, sistema, historico)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)`,
-      [id, aeronaveId, nome, partNumber, serialNumber, limiteHoras, limiteDias, horasInstalacao, horasInstalacaoMotor || 0, horasInstalacaoHelice || 0, dataInstalacao, ultimaRevisaoHoras, ultimaRevisaoData, primaryNome, primaryDados, anexosJson, marca || null, condicao || null, oficinaExecutante || null, sistema || 'celula', historicoJson]
+      `INSERT INTO componentes (id, aeronave_id, nome, part_number, serial_number, limite_horas, limite_dias, horas_instalacao, horas_instalacao_motor, horas_instalacao_helice, data_instalacao, ultima_revisao_horas, ultima_revisao_data, nome_anexo, dados_anexo, anexos, anexos_meta, marca, condicao, oficina_executante, sistema, historico, porte_obrigatorio)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23)`,
+      [id, aeronaveId, nome, partNumber, serialNumber, limiteHoras, limiteDias, horasInstalacao, horasInstalacaoMotor || 0, horasInstalacaoHelice || 0, dataInstalacao, ultimaRevisaoHoras, ultimaRevisaoData, primaryNome, primaryDados, anexosJson, anexosMetaJson, marca || null, condicao || null, oficinaExecutante || null, sistema || 'celula', historicoJson, isPorteObrigatorio]
     );
     return {
       ...comp,
-      anexos: anexosList,
-      nomeAnexo: primaryNome || undefined,
-      dadosAnexo: primaryDados || undefined,
-      historico: historicoList
+      anexos: buildLightAnexos('componentes', id, anexosMeta),
+      nomeAnexo: undefined,
+      dadosAnexo: undefined,
+      historico: historicoList,
+      porteObrigatorio: isPorteObrigatorio
     };
   } catch (err: any) {
     setDbConnectionError('Erro ao adicionar componente: ' + err.message);
@@ -816,18 +1083,19 @@ export async function addComponente(comp: ComponenteControlado): Promise<Compone
 export async function updateComponente(comp: ComponenteControlado): Promise<ComponenteControlado> {
   try {
     const p = checkPool();
-    const { id, aeronaveId, nome, partNumber, serialNumber, limiteHoras, limiteDias, horasInstalacao, horasInstalacaoMotor, horasInstalacaoHelice, dataInstalacao, ultimaRevisaoHoras, ultimaRevisaoData, nomeAnexo, dadosAnexo, anexos, marca, condicao, oficinaExecutante, sistema, historico } = comp;
-    const anexosList = Array.isArray(anexos)
-      ? anexos.filter(a => a && a.nome && a.dados)
-      : (nomeAnexo && dadosAnexo ? [{ nome: nomeAnexo, dados: dadosAnexo }] : []);
+    const { id, aeronaveId, nome, partNumber, serialNumber, limiteHoras, limiteDias, horasInstalacao, horasInstalacaoMotor, horasInstalacaoHelice, dataInstalacao, ultimaRevisaoHoras, ultimaRevisaoData, nomeAnexo, dadosAnexo, anexos, marca, condicao, oficinaExecutante, sistema, historico, porteObrigatorio } = comp;
+    const anexosList = await resolveAnexosForSave(p, 'componentes', id, anexos, nomeAnexo, dadosAnexo);
     const primaryNome = anexosList[0]?.nome || null;
     const primaryDados = anexosList[0]?.dados || null;
     const anexosJson = anexosList.length > 0 ? JSON.stringify(anexosList) : null;
+    const anexosMeta = buildAnexosMeta(anexosList);
+    const anexosMetaJson = JSON.stringify(anexosMeta);
+    const isPorteObrigatorio = Boolean(porteObrigatorio);
 
-    const existingRes = await p.query(
+    const existingRes = await queryWithRetry(() => p.query(
       'SELECT sistema, data_instalacao, ultima_revisao_data, horas_instalacao, horas_instalacao_motor, horas_instalacao_helice, oficina_executante, historico FROM componentes WHERE id = $1',
       [id]
-    );
+    ));
     const prevRow = existingRes.rows[0];
     let historicoList = Array.isArray(historico)
       ? parseHistoricoArray(historico)
@@ -852,15 +1120,16 @@ export async function updateComponente(comp: ComponenteControlado): Promise<Comp
     const historicoJson = historicoList.length > 0 ? JSON.stringify(historicoList) : null;
 
     await p.query(
-      `UPDATE componentes SET aeronave_id = $1, nome = $2, part_number = $3, serial_number = $4, limite_horas = $5, limite_dias = $6, horas_instalacao = $7, horas_instalacao_motor = $8, horas_instalacao_helice = $9, data_instalacao = $10, ultima_revisao_horas = $11, ultima_revisao_data = $12, nome_anexo = $13, dados_anexo = $14, anexos = $15, marca = $16, condicao = $17, oficina_executante = $18, sistema = $19, historico = $20 WHERE id = $21`,
-      [aeronaveId, nome, partNumber, serialNumber, limiteHoras, limiteDias, horasInstalacao, horasInstalacaoMotor || 0, horasInstalacaoHelice || 0, dataInstalacao, ultimaRevisaoHoras, ultimaRevisaoData, primaryNome, primaryDados, anexosJson, marca || null, condicao || null, oficinaExecutante || null, sistema || 'celula', historicoJson, id]
+      `UPDATE componentes SET aeronave_id = $1, nome = $2, part_number = $3, serial_number = $4, limite_horas = $5, limite_dias = $6, horas_instalacao = $7, horas_instalacao_motor = $8, horas_instalacao_helice = $9, data_instalacao = $10, ultima_revisao_horas = $11, ultima_revisao_data = $12, nome_anexo = $13, dados_anexo = $14, anexos = $15, anexos_meta = $16, marca = $17, condicao = $18, oficina_executante = $19, sistema = $20, historico = $21, porte_obrigatorio = $22 WHERE id = $23`,
+      [aeronaveId, nome, partNumber, serialNumber, limiteHoras, limiteDias, horasInstalacao, horasInstalacaoMotor || 0, horasInstalacaoHelice || 0, dataInstalacao, ultimaRevisaoHoras, ultimaRevisaoData, primaryNome, primaryDados, anexosJson, anexosMetaJson, marca || null, condicao || null, oficinaExecutante || null, sistema || 'celula', historicoJson, isPorteObrigatorio, id]
     );
     return {
       ...comp,
-      anexos: anexosList,
-      nomeAnexo: primaryNome || undefined,
-      dadosAnexo: primaryDados || undefined,
-      historico: historicoList
+      anexos: buildLightAnexos('componentes', id, anexosMeta),
+      nomeAnexo: undefined,
+      dadosAnexo: undefined,
+      historico: historicoList,
+      porteObrigatorio: isPorteObrigatorio
     };
   } catch (err: any) {
     setDbConnectionError('Erro ao atualizar componente: ' + err.message);
@@ -913,8 +1182,9 @@ function parseAnexosArray(raw: any, legacyNome?: any, legacyDados?: any): AnexoC
   return list;
 }
 
-function mapRevisaoRow(row: any): RevisaoLaudo {
-  const anexosList = parseAnexosArray(row.anexos, row.nome_anexo, row.dados_anexo);
+function mapRevisaoRow(row: any, metaOverride?: AnexoMetaItem[]): RevisaoLaudo {
+  const meta = metaOverride ?? parseAnexosMeta(row.anexos_meta) ?? [];
+  const anexosList = buildLightAnexos('revisoes', row.id, meta);
   return {
     id: row.id,
     aeronaveId: row.aeronave_id,
@@ -928,8 +1198,8 @@ function mapRevisaoRow(row: any): RevisaoLaudo {
     oficinaExecutante: row.oficina_executante || undefined,
     descricao: row.descricao,
     tipo: row.tipo as any,
-    nomeAnexo: anexosList.length > 0 ? undefined : (row.nome_anexo || undefined),
-    dadosAnexo: anexosList.length > 0 ? undefined : (row.dados_anexo || undefined),
+    nomeAnexo: undefined,
+    dadosAnexo: undefined,
     anexos: anexosList,
     created_at: row.created_at
   };
@@ -940,17 +1210,24 @@ export async function getRevisoes(aeronaveId?: string): Promise<RevisaoLaudo[]> 
     const p = checkPool();
     let query = `SELECT id, aeronave_id, componente_id, componentes_ids, inspecoes_ids, data,
       horas_na_revisao, horas_motor_na_revisao, horas_helice_na_revisao, oficina_executante, descricao, tipo,
-      nome_anexo, CASE WHEN anexos IS NULL THEN dados_anexo ELSE NULL END AS dados_anexo,
-      anexos, created_at
+      anexos_meta, created_at
       FROM revisoes`;
-    const params = [];
+    const params: any[] = [];
     if (aeronaveId) {
       query += ' WHERE aeronave_id = $1';
       params.push(aeronaveId);
     }
     query += ' ORDER BY data DESC, created_at DESC';
-    const res = await p.query(query, params);
-    return res.rows.map(mapRevisaoRow);
+    const res = await queryWithRetry(() => p.query(query, params));
+    const results: RevisaoLaudo[] = [];
+    for (const row of res.rows) {
+      let meta = parseAnexosMeta(row.anexos_meta);
+      if (meta === null) {
+        meta = await ensureRowAnexosMeta(p, 'revisoes', row.id);
+      }
+      results.push(mapRevisaoRow(row, meta));
+    }
+    return results;
   } catch (err: any) {
     setDbConnectionError('Erro na consulta de revisões: ' + err.message);
     throw err;
@@ -995,6 +1272,8 @@ export async function addRevisao(rev: RevisaoLaudo): Promise<RevisaoLaudo> {
     const primaryRevNome = revAnexosList[0]?.nome || null;
     const primaryRevDados = revAnexosList[0]?.dados || null;
     const revAnexosJson = revAnexosList.length > 0 ? JSON.stringify(revAnexosList) : null;
+    const revAnexosMeta = buildAnexosMeta(revAnexosList);
+    const revAnexosMetaJson = JSON.stringify(revAnexosMeta);
 
     await client.query('BEGIN');
 
@@ -1017,8 +1296,8 @@ export async function addRevisao(rev: RevisaoLaudo): Promise<RevisaoLaudo> {
     );
 
     await client.query(
-      `INSERT INTO revisoes (id, aeronave_id, componente_id, componentes_ids, inspecoes_ids, data, horas_na_revisao, horas_motor_na_revisao, horas_helice_na_revisao, oficina_executante, descricao, tipo, nome_anexo, dados_anexo, anexos)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
+      `INSERT INTO revisoes (id, aeronave_id, componente_id, componentes_ids, inspecoes_ids, data, horas_na_revisao, horas_motor_na_revisao, horas_helice_na_revisao, oficina_executante, descricao, tipo, nome_anexo, dados_anexo, anexos, anexos_meta)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`,
       [
         id,
         aeronaveId,
@@ -1034,15 +1313,17 @@ export async function addRevisao(rev: RevisaoLaudo): Promise<RevisaoLaudo> {
         tipo,
         primaryRevNome,
         primaryRevDados,
-        revAnexosJson
+        revAnexosJson,
+        revAnexosMetaJson
       ]
     );
 
     // Atualiza cumprimento de todos os componentes selecionados preservando o histórico anterior
+    // (anexos da revisão/CVA permanecem na tabela revisoes e são exibidos dinamicamente no componente)
     for (const targetCompId of compIdsList) {
       const compRes = await client.query(
         `SELECT sistema, data_instalacao, ultima_revisao_data, horas_instalacao, horas_instalacao_motor,
-                horas_instalacao_helice, oficina_executante, historico, nome_anexo, dados_anexo, anexos
+                horas_instalacao_helice, oficina_executante, historico
          FROM componentes WHERE id = $1`,
         [targetCompId]
       );
@@ -1068,43 +1349,29 @@ export async function addRevisao(rev: RevisaoLaudo): Promise<RevisaoLaudo> {
       const histJson = histList.length > 0 ? JSON.stringify(histList) : null;
       const nextOficina = oficinaClean || prevOficina || null;
 
-      const anexosList = parseAnexosArray(compRow?.anexos, compRow?.nome_anexo, compRow?.dados_anexo);
-      for (const novoAnexo of revAnexosList) {
-        const alreadyExists = anexosList.some(
-          (a) => a.nome === novoAnexo.nome && a.dados === novoAnexo.dados
-        );
-        if (!alreadyExists) {
-          anexosList.push(novoAnexo);
-        }
-      }
-
-      const primaryNome = anexosList[0]?.nome || compRow?.nome_anexo || null;
-      const primaryDados = anexosList[0]?.dados || compRow?.dados_anexo || null;
-      const anexosJson = anexosList.length > 0 ? JSON.stringify(anexosList) : null;
-
       if (sistemaComp === 'motor') {
         await client.query(
           `UPDATE componentes
            SET horas_instalacao = $1, horas_instalacao_motor = $2, ultima_revisao_horas = 0, ultima_revisao_data = $3,
-               oficina_executante = $4, historico = $5, nome_anexo = $6, dados_anexo = $7, anexos = $8
-           WHERE id = $9`,
-          [tipo === 'cva' ? horasCelulaAtual : horasAeroCelula, horasMotorAtual, data, nextOficina, histJson, primaryNome, primaryDados, anexosJson, targetCompId]
+               oficina_executante = $4, historico = $5
+           WHERE id = $6`,
+          [tipo === 'cva' ? horasCelulaAtual : horasAeroCelula, horasMotorAtual, data, nextOficina, histJson, targetCompId]
         );
       } else if (sistemaComp === 'helice') {
         await client.query(
           `UPDATE componentes
            SET horas_instalacao = $1, horas_instalacao_helice = $2, ultima_revisao_horas = 0, ultima_revisao_data = $3,
-               oficina_executante = $4, historico = $5, nome_anexo = $6, dados_anexo = $7, anexos = $8
-           WHERE id = $9`,
-          [tipo === 'cva' ? horasCelulaAtual : horasAeroCelula, horasHeliceAtual, data, nextOficina, histJson, primaryNome, primaryDados, anexosJson, targetCompId]
+               oficina_executante = $4, historico = $5
+           WHERE id = $6`,
+          [tipo === 'cva' ? horasCelulaAtual : horasAeroCelula, horasHeliceAtual, data, nextOficina, histJson, targetCompId]
         );
       } else {
         await client.query(
           `UPDATE componentes
            SET horas_instalacao = $1, ultima_revisao_horas = 0, ultima_revisao_data = $2,
-               oficina_executante = $3, historico = $4, nome_anexo = $5, dados_anexo = $6, anexos = $7
-           WHERE id = $8`,
-          [horasCelulaAtual, data, nextOficina, histJson, primaryNome, primaryDados, anexosJson, targetCompId]
+               oficina_executante = $3, historico = $4
+           WHERE id = $5`,
+          [horasCelulaAtual, data, nextOficina, histJson, targetCompId]
         );
       }
     }
@@ -1155,9 +1422,9 @@ export async function addRevisao(rev: RevisaoLaudo): Promise<RevisaoLaudo> {
       horasMotorNaRevisao: horasMotorAtual,
       horasHeliceNaRevisao: horasHeliceAtual,
       oficinaExecutante: oficinaClean || undefined,
-      nomeAnexo: primaryRevNome || undefined,
-      dadosAnexo: primaryRevDados || undefined,
-      anexos: revAnexosList
+      nomeAnexo: undefined,
+      dadosAnexo: undefined,
+      anexos: buildLightAnexos('revisoes', id, revAnexosMeta)
     };
   } catch (err: any) {
     await client.query('ROLLBACK').catch(() => {});
@@ -1182,7 +1449,10 @@ export async function updateRevisaoOficina(
 
     await client.query('BEGIN');
 
-    const revRes = await client.query('SELECT * FROM revisoes WHERE id = $1', [revisaoId]);
+    const revRes = await client.query(
+      'SELECT id, aeronave_id, componente_id, componentes_ids, inspecoes_ids, data, horas_na_revisao, horas_motor_na_revisao, horas_helice_na_revisao, oficina_executante, descricao, tipo, anexos_meta, created_at FROM revisoes WHERE id = $1',
+      [revisaoId]
+    );
     if (revRes.rows.length === 0) {
       throw new Error('Registro de revisão/CVA não encontrado.');
     }
@@ -1190,7 +1460,7 @@ export async function updateRevisaoOficina(
     const prevRevOficina = revRow.oficina_executante ? String(revRow.oficina_executante).trim() : '';
 
     const updRes = await client.query(
-      'UPDATE revisoes SET oficina_executante = $1 WHERE id = $2 RETURNING *',
+      'UPDATE revisoes SET oficina_executante = $1 WHERE id = $2 RETURNING id, aeronave_id, componente_id, componentes_ids, inspecoes_ids, data, horas_na_revisao, horas_motor_na_revisao, horas_helice_na_revisao, oficina_executante, descricao, tipo, anexos_meta, created_at',
       [oficinaClean, revisaoId]
     );
 
@@ -1306,7 +1576,12 @@ export async function updateRevisaoOficina(
     }
 
     await client.query('COMMIT');
-    return mapRevisaoRow(updRes.rows[0]);
+    const updatedRow = updRes.rows[0];
+    let meta = parseAnexosMeta(updatedRow.anexos_meta);
+    if (meta === null) {
+      meta = await ensureRowAnexosMeta(p, 'revisoes', revisaoId);
+    }
+    return mapRevisaoRow(updatedRow, meta);
   } catch (err: any) {
     await client.query('ROLLBACK').catch(() => {});
     setDbConnectionError('Erro ao atualizar oficina executante: ' + err.message);
@@ -1347,51 +1622,22 @@ export async function appendAnexosRevisao(revisaoId: string, novosAnexos: AnexoC
     const primaryNome = row.nome_anexo || anexosList[0]?.nome || null;
     const primaryDados = row.dados_anexo || anexosList[0]?.dados || null;
     const anexosJson = JSON.stringify(anexosList);
+    const meta = buildAnexosMeta(anexosList);
+    const metaJson = JSON.stringify(meta);
 
     const updRes = await client.query(
       `UPDATE revisoes
        SET anexos = $1,
-           nome_anexo = COALESCE(nome_anexo, $2),
-           dados_anexo = COALESCE(dados_anexo, $3)
-       WHERE id = $4
-       RETURNING *`,
-      [anexosJson, primaryNome, primaryDados, revisaoId]
+           anexos_meta = $2,
+           nome_anexo = COALESCE(nome_anexo, $3),
+           dados_anexo = COALESCE(dados_anexo, $4)
+       WHERE id = $5
+       RETURNING id, aeronave_id, componente_id, componentes_ids, inspecoes_ids, data, horas_na_revisao, horas_motor_na_revisao, horas_helice_na_revisao, oficina_executante, descricao, tipo, anexos_meta, created_at`,
+      [anexosJson, metaJson, primaryNome, primaryDados, revisaoId]
     );
-
-    const linkedCompIds = Array.from(
-      new Set([
-        ...parseIdArray(row.componentes_ids),
-        ...(row.componente_id ? [String(row.componente_id)] : []),
-      ])
-    );
-
-    for (const compId of linkedCompIds) {
-      const compRes = await client.query(
-        'SELECT nome_anexo, dados_anexo, anexos FROM componentes WHERE id = $1',
-        [compId]
-      );
-      if (compRes.rows.length === 0) continue;
-      const compRow = compRes.rows[0];
-      const compAnexos = parseAnexosArray(compRow?.anexos, compRow?.nome_anexo, compRow?.dados_anexo);
-      let changed = false;
-      for (const novo of cleanNovos) {
-        if (!compAnexos.some((a) => a.nome === novo.nome && a.dados === novo.dados)) {
-          compAnexos.push(novo);
-          changed = true;
-        }
-      }
-      if (changed) {
-        const compPrimaryNome = compAnexos[0]?.nome || compRow?.nome_anexo || null;
-        const compPrimaryDados = compAnexos[0]?.dados || compRow?.dados_anexo || null;
-        await client.query(
-          `UPDATE componentes SET nome_anexo = $1, dados_anexo = $2, anexos = $3 WHERE id = $4`,
-          [compPrimaryNome, compPrimaryDados, JSON.stringify(compAnexos), compId]
-        );
-      }
-    }
 
     await client.query('COMMIT');
-    return mapRevisaoRow(updRes.rows[0]);
+    return mapRevisaoRow(updRes.rows[0], meta);
   } catch (err: any) {
     await client.query('ROLLBACK').catch(() => {});
     setDbConnectionError('Erro ao anexar PDF na revisão/CVA: ' + err.message);
@@ -1415,7 +1661,7 @@ export async function deleteRevisao(id: string): Promise<void> {
 export async function getUsuariosOficina(clienteId: string): Promise<UsuarioOficina[]> {
   try {
     const p = checkPool();
-    const res = await p.query('SELECT * FROM usuarios_oficina WHERE cliente_id = $1 ORDER BY nome ASC', [clienteId]);
+    const res = await queryWithRetry(() => p.query('SELECT * FROM usuarios_oficina WHERE cliente_id = $1 ORDER BY nome ASC', [clienteId]));
     return res.rows.map(row => ({
       id: row.id,
       clienteId: row.cliente_id,
@@ -1435,7 +1681,7 @@ export async function getUsuariosOficina(clienteId: string): Promise<UsuarioOfic
 export async function getUsuarioOficinaByEmail(email: string): Promise<UsuarioOficina | null> {
   try {
     const p = checkPool();
-    const res = await p.query('SELECT * FROM usuarios_oficina WHERE LOWER(email) = $1', [email.toLowerCase().trim()]);
+    const res = await queryWithRetry(() => p.query('SELECT * FROM usuarios_oficina WHERE LOWER(email) = $1', [email.toLowerCase().trim()]));
     if (res.rows.length === 0) return null;
     const row = res.rows[0];
     return {
@@ -1498,7 +1744,7 @@ export async function deleteUsuarioOficina(id: string): Promise<void> {
 export async function getUsuariosPilotos(clienteId: string): Promise<UsuarioPiloto[]> {
   try {
     const p = checkPool();
-    const res = await p.query('SELECT * FROM usuarios_pilotos WHERE cliente_id = $1 ORDER BY nome ASC', [clienteId]);
+    const res = await queryWithRetry(() => p.query('SELECT * FROM usuarios_pilotos WHERE cliente_id = $1 ORDER BY nome ASC', [clienteId]));
     return res.rows.map(row => ({
       id: row.id,
       clienteId: row.cliente_id,
@@ -1521,7 +1767,7 @@ export async function getUsuarioPilotoByEmail(email: string): Promise<UsuarioPil
     const clean = email.toLowerCase().trim();
     if (!clean) return null;
     const p = checkPool();
-    const res = await p.query('SELECT * FROM usuarios_pilotos WHERE LOWER(email) = $1', [clean]);
+    const res = await queryWithRetry(() => p.query('SELECT * FROM usuarios_pilotos WHERE LOWER(email) = $1', [clean]));
     if (res.rows.length === 0) return null;
     const row = res.rows[0];
     return {
@@ -1546,7 +1792,7 @@ export async function getUsuarioPilotoByCanac(canac: string): Promise<UsuarioPil
     const clean = String(canac || '').replace(/\D/g, '').slice(0, 6);
     if (!clean) return null;
     const p = checkPool();
-    const res = await p.query('SELECT * FROM usuarios_pilotos WHERE canac = $1', [clean]);
+    const res = await queryWithRetry(() => p.query('SELECT * FROM usuarios_pilotos WHERE canac = $1', [clean]));
     if (res.rows.length === 0) return null;
     const row = res.rows[0];
     return {
@@ -1621,7 +1867,7 @@ export async function getInspecoesPeriodicas(aeronaveId?: string): Promise<Inspe
       params.push(aeronaveId);
     }
     query += ' ORDER BY nome ASC';
-    const res = await p.query(query, params);
+    const res = await queryWithRetry(() => p.query(query, params));
     return res.rows.map(row => ({
       id: row.id,
       aeronaveId: row.aeronave_id,
@@ -1636,6 +1882,7 @@ export async function getInspecoesPeriodicas(aeronaveId?: string): Promise<Inspe
       horasMotorNaInspecao: row.horas_motor_na_inspecao !== null && row.horas_motor_na_inspecao !== undefined ? Number(row.horas_motor_na_inspecao) : 0,
       oficinaExecutante: row.oficina_executante || undefined,
       historico: parseHistoricoArray(row.historico),
+      porteObrigatorio: Boolean(row.porte_obrigatorio),
       created_at: row.created_at
     }));
   } catch (err: any) {
@@ -1660,15 +1907,17 @@ export async function addInspecaoPeriodica(insp: InspecaoPeriodica): Promise<Ins
       horasCelulaNaInspecao,
       horasMotorNaInspecao,
       oficinaExecutante,
-      historico
+      historico,
+      porteObrigatorio
     } = insp;
 
     const historicoList = parseHistoricoArray(historico);
     const historicoJson = historicoList.length > 0 ? JSON.stringify(historicoList) : null;
+    const isPorteObrigatorio = Boolean(porteObrigatorio);
 
     await p.query(
-      `INSERT INTO inspecoes_periodicas (id, aeronave_id, nome, sistema, conteudo, observacao, limite_horas, limite_dias, data_realizacao, horas_celula_na_inspecao, horas_motor_na_inspecao, oficina_executante, historico)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+      `INSERT INTO inspecoes_periodicas (id, aeronave_id, nome, sistema, conteudo, observacao, limite_horas, limite_dias, data_realizacao, horas_celula_na_inspecao, horas_motor_na_inspecao, oficina_executante, historico, porte_obrigatorio)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
       [
         id,
         aeronaveId,
@@ -1682,10 +1931,11 @@ export async function addInspecaoPeriodica(insp: InspecaoPeriodica): Promise<Ins
         horasCelulaNaInspecao || 0,
         sistema === 'motor' ? (horasMotorNaInspecao || 0) : 0,
         oficinaExecutante || null,
-        historicoJson
+        historicoJson,
+        isPorteObrigatorio
       ]
     );
-    return { ...insp, historico: historicoList };
+    return { ...insp, historico: historicoList, porteObrigatorio: isPorteObrigatorio };
   } catch (err: any) {
     setDbConnectionError('Erro ao adicionar inspeção periódica: ' + err.message);
     throw err;
@@ -1708,7 +1958,8 @@ export async function updateInspecaoPeriodica(insp: InspecaoPeriodica): Promise<
       horasCelulaNaInspecao,
       horasMotorNaInspecao,
       oficinaExecutante,
-      historico
+      historico,
+      porteObrigatorio
     } = insp;
 
     const existingRes = await p.query(
@@ -1735,9 +1986,10 @@ export async function updateInspecaoPeriodica(insp: InspecaoPeriodica): Promise<
       }
     }
     const historicoJson = historicoList.length > 0 ? JSON.stringify(historicoList) : null;
+    const isPorteObrigatorio = Boolean(porteObrigatorio);
 
     await p.query(
-      `UPDATE inspecoes_periodicas SET aeronave_id = $1, nome = $2, sistema = $3, conteudo = $4, observacao = $5, limite_horas = $6, limite_dias = $7, data_realizacao = $8, horas_celula_na_inspecao = $9, horas_motor_na_inspecao = $10, oficina_executante = $11, historico = $12 WHERE id = $13`,
+      `UPDATE inspecoes_periodicas SET aeronave_id = $1, nome = $2, sistema = $3, conteudo = $4, observacao = $5, limite_horas = $6, limite_dias = $7, data_realizacao = $8, horas_celula_na_inspecao = $9, horas_motor_na_inspecao = $10, oficina_executante = $11, historico = $12, porte_obrigatorio = $13 WHERE id = $14`,
       [
         aeronaveId,
         nome,
@@ -1751,10 +2003,11 @@ export async function updateInspecaoPeriodica(insp: InspecaoPeriodica): Promise<
         sistema === 'motor' ? (horasMotorNaInspecao || 0) : 0,
         oficinaExecutante || null,
         historicoJson,
+        isPorteObrigatorio,
         id
       ]
     );
-    return { ...insp, historico: historicoList };
+    return { ...insp, historico: historicoList, porteObrigatorio: isPorteObrigatorio };
   } catch (err: any) {
     setDbConnectionError('Erro ao atualizar inspeção periódica: ' + err.message);
     throw err;
@@ -1780,27 +2033,21 @@ function normalizeCadernetaTipo(tipo?: string): 'celula' | 'motor' | 'helice' {
 export async function getCadernetas(aeronaveId?: string): Promise<Caderneta[]> {
   try {
     const p = checkPool();
-    let query = 'SELECT * FROM cadernetas';
+    let query = 'SELECT id, aeronave_id, tipo, nome, fabricante, modelo, numero_serie, anexos_meta, created_at FROM cadernetas';
     const params: any[] = [];
     if (aeronaveId) {
       query += ' WHERE aeronave_id = $1';
       params.push(aeronaveId);
     }
     query += ' ORDER BY created_at DESC, nome ASC';
-    const res = await p.query(query, params);
-    return res.rows.map(row => {
-      let anexosList: { nome: string; dados: string }[] = [];
-      if (row.anexos) {
-        try {
-          const parsed = typeof row.anexos === 'string' ? JSON.parse(row.anexos) : row.anexos;
-          if (Array.isArray(parsed)) {
-            anexosList = parsed.filter((a: any) => a && a.nome && a.dados);
-          }
-        } catch {
-          anexosList = [];
-        }
+    const res = await queryWithRetry(() => p.query(query, params));
+    const results: Caderneta[] = [];
+    for (const row of res.rows) {
+      let meta = parseAnexosMeta(row.anexos_meta);
+      if (meta === null) {
+        meta = await ensureRowAnexosMeta(p, 'cadernetas', row.id);
       }
-      return {
+      results.push({
         id: row.id,
         aeronaveId: row.aeronave_id,
         tipo: normalizeCadernetaTipo(row.tipo),
@@ -1808,10 +2055,11 @@ export async function getCadernetas(aeronaveId?: string): Promise<Caderneta[]> {
         fabricante: row.fabricante || '',
         modelo: row.modelo || '',
         numeroSerie: row.numero_serie || '',
-        anexos: anexosList,
+        anexos: buildLightAnexos('cadernetas', row.id, meta),
         created_at: row.created_at
-      };
-    });
+      });
+    }
+    return results;
   } catch (err: any) {
     setDbConnectionError('Erro na consulta de cadernetas: ' + err.message);
     throw err;
@@ -1823,13 +2071,15 @@ export async function addCaderneta(cad: Caderneta): Promise<Caderneta> {
     const p = checkPool();
     const tipoNorm = normalizeCadernetaTipo(cad.tipo);
     const anexosList = Array.isArray(cad.anexos)
-      ? cad.anexos.filter(a => a && a.nome && a.dados)
+      ? cad.anexos.filter(a => a && a.nome && a.dados && a.dados.startsWith('data:'))
       : [];
     const anexosJson = anexosList.length > 0 ? JSON.stringify(anexosList) : null;
+    const anexosMeta = buildAnexosMeta(anexosList);
+    const anexosMetaJson = JSON.stringify(anexosMeta);
 
     await p.query(
-      `INSERT INTO cadernetas (id, aeronave_id, tipo, nome, fabricante, modelo, numero_serie, anexos)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+      `INSERT INTO cadernetas (id, aeronave_id, tipo, nome, fabricante, modelo, numero_serie, anexos, anexos_meta)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
       [
         cad.id,
         cad.aeronaveId,
@@ -1838,7 +2088,8 @@ export async function addCaderneta(cad: Caderneta): Promise<Caderneta> {
         cad.fabricante || '',
         cad.modelo || '',
         cad.numeroSerie || '',
-        anexosJson
+        anexosJson,
+        anexosMetaJson
       ]
     );
 
@@ -1848,7 +2099,7 @@ export async function addCaderneta(cad: Caderneta): Promise<Caderneta> {
       fabricante: cad.fabricante || '',
       modelo: cad.modelo || '',
       numeroSerie: cad.numeroSerie || '',
-      anexos: anexosList
+      anexos: buildLightAnexos('cadernetas', cad.id, anexosMeta)
     };
   } catch (err: any) {
     setDbConnectionError('Erro ao adicionar caderneta: ' + err.message);
@@ -1860,13 +2111,13 @@ export async function updateCaderneta(cad: Caderneta): Promise<Caderneta> {
   try {
     const p = checkPool();
     const tipoNorm = normalizeCadernetaTipo(cad.tipo);
-    const anexosList = Array.isArray(cad.anexos)
-      ? cad.anexos.filter(a => a && a.nome && a.dados)
-      : [];
+    const anexosList = await resolveAnexosForSave(p, 'cadernetas', cad.id, cad.anexos);
     const anexosJson = anexosList.length > 0 ? JSON.stringify(anexosList) : null;
+    const anexosMeta = buildAnexosMeta(anexosList);
+    const anexosMetaJson = JSON.stringify(anexosMeta);
 
     await p.query(
-      `UPDATE cadernetas SET aeronave_id = $1, tipo = $2, nome = $3, fabricante = $4, modelo = $5, numero_serie = $6, anexos = $7 WHERE id = $8`,
+      `UPDATE cadernetas SET aeronave_id = $1, tipo = $2, nome = $3, fabricante = $4, modelo = $5, numero_serie = $6, anexos = $7, anexos_meta = $8 WHERE id = $9`,
       [
         cad.aeronaveId,
         tipoNorm,
@@ -1875,6 +2126,7 @@ export async function updateCaderneta(cad: Caderneta): Promise<Caderneta> {
         cad.modelo || '',
         cad.numeroSerie || '',
         anexosJson,
+        anexosMetaJson,
         cad.id
       ]
     );
@@ -1885,7 +2137,7 @@ export async function updateCaderneta(cad: Caderneta): Promise<Caderneta> {
       fabricante: cad.fabricante || '',
       modelo: cad.modelo || '',
       numeroSerie: cad.numeroSerie || '',
-      anexos: anexosList
+      anexos: buildLightAnexos('cadernetas', cad.id, anexosMeta)
     };
   } catch (err: any) {
     setDbConnectionError('Erro ao atualizar caderneta: ' + err.message);

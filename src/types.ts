@@ -79,6 +79,19 @@ export interface AnexoComponente {
   dados: string;
 }
 
+export interface HistoricoCumprimento {
+  id?: string;
+  data: string; // YYYY-MM-DD (vazio se data anterior desconhecida)
+  horasCelula?: number;
+  horasMotor?: number;
+  horasHelice?: number;
+  oficinaExecutante?: string;
+  origem?: 'cadastro' | 'revisao' | 'cva' | 'edicao';
+  revisaoId?: string;
+  descricao?: string;
+  registradoEm?: string;
+}
+
 export interface ComponenteControlado {
   id: string;
   aeronaveId: string;
@@ -108,6 +121,7 @@ export interface ComponenteControlado {
   condicao?: 'novo' | 'overhaul'; // Condição do componente: novo ou overhaul
   oficinaExecutante?: string; // Oficina executante do componente
   sistema?: 'celula' | 'motor' | 'helice'; // Associação com Célula, Motor ou Hélice
+  historico?: HistoricoCumprimento[]; // Histórico de revisões / cumprimentos anteriores
 
   created_at?: string;
 }
@@ -122,10 +136,12 @@ export interface RevisaoLaudo {
   horasNaRevisao: number; // Horas acumuladas da aeronave (Célula) na revisão
   horasMotorNaRevisao?: number; // Horas acumuladas do motor na revisão/CVA
   horasHeliceNaRevisao?: number; // Horas acumuladas da hélice na revisão/CVA
+  oficinaExecutante?: string; // Oficina executante da revisão / CVA
   descricao: string;
   tipo: 'preventiva' | 'corretiva' | 'periodica' | 'cva';
   nomeAnexo?: string; // Nome do arquivo anexo (PDF, Imagem, etc.)
   dadosAnexo?: string; // Conteúdo do arquivo em formato Base64 para visualização ou download
+  anexos?: AnexoComponente[]; // Lista de múltiplos documentos anexos
   created_at?: string;
 }
 
@@ -142,6 +158,7 @@ export interface InspecaoPeriodica {
   horasCelulaNaInspecao: number;
   horasMotorNaInspecao?: number;
   oficinaExecutante?: string;
+  historico?: HistoricoCumprimento[]; // Histórico de cumprimentos anteriores
   created_at?: string;
 }
 

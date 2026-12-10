@@ -1,7 +1,7 @@
 import { Pool } from 'pg';
 import fs from 'fs';
 import path from 'path';
-import { Cliente, Aeronave, HistoricoVoo, ComponenteControlado, InspecaoPeriodica, RevisaoLaudo, UsuarioOficina, UsuarioPiloto, Caderneta } from '../types';
+import { Cliente, Aeronave, HistoricoVoo, ComponenteControlado, InspecaoPeriodica, RevisaoLaudo, UsuarioOficina, UsuarioPiloto, Caderneta, AnexoComponente, HistoricoCumprimento } from '../types';
 
 let pool: Pool | null = null;
 let dbConnectionError: string | null = null;
@@ -52,7 +52,14 @@ function setupPool(customUrl?: string) {
       ...config,
       max: 15,
       idleTimeoutMillis: 30005,
-      connectionTimeoutMillis: 5000,
+      connectionTimeoutMillis: 30000,
+      keepAlive: true,
+      keepAliveInitialDelayMillis: 10000,
+      statement_timeout: 120000,
+      query_timeout: 120000,
+    });
+    pool.on('error', (err) => {
+      console.error('Erro em cliente ocioso do PostgreSQL Pool:', err?.message || err);
     });
     dbConnectionError = null;
     console.log('PostgreSQL Pool configurado dinamicamente com sucesso.');
@@ -120,15 +127,14 @@ export function getDbConnectionStatus() {
 }
 
 export function setDbConnectionError(err: string | null) {
-  dbConnectionError = err;
+  if (err) {
+    console.error('PostgreSQL query error:', err);
+  }
 }
 
 function checkPool(): Pool {
-  if (dbConnectionError) {
-    throw new Error(dbConnectionError);
-  }
   if (!pool) {
-    throw new Error('O pool de conexão ao banco de dados não foi inicializado.');
+    throw new Error(dbConnectionError || 'O pool de conexão ao banco de dados não foi inicializado.');
   }
   return pool;
 }
@@ -259,6 +265,7 @@ export async function initDb() {
         ALTER TABLE componentes ADD COLUMN IF NOT EXISTS sistema VARCHAR(50) DEFAULT 'celula';
         ALTER TABLE componentes ADD COLUMN IF NOT EXISTS horas_instalacao_motor DOUBLE PRECISION DEFAULT 0;
         ALTER TABLE componentes ADD COLUMN IF NOT EXISTS horas_instalacao_helice DOUBLE PRECISION DEFAULT 0;
+        ALTER TABLE componentes ADD COLUMN IF NOT EXISTS historico TEXT;
         
         -- Inicializa dados de migração para novos campos
         UPDATE componentes SET horas_instalacao_motor = horas_instalacao WHERE sistema = 'motor' AND (horas_instalacao_motor IS NULL OR horas_instalacao_motor = 0);
@@ -274,10 +281,12 @@ export async function initDb() {
           horas_na_revisao DOUBLE PRECISION NOT NULL,
           horas_motor_na_revisao DOUBLE PRECISION DEFAULT 0,
           horas_helice_na_revisao DOUBLE PRECISION DEFAULT 0,
+          oficina_executante VARCHAR(255),
           descricao TEXT,
           tipo VARCHAR(50) DEFAULT 'periodica',
           nome_anexo VARCHAR(255),
           dados_anexo TEXT,
+          anexos TEXT,
           created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
           CONSTRAINT fk_aeronave_rev FOREIGN KEY (aeronave_id) REFERENCES aeronaves(id) ON DELETE CASCADE,
           CONSTRAINT fk_componente_rev FOREIGN KEY (componente_id) REFERENCES componentes(id) ON DELETE SET NULL
@@ -287,6 +296,8 @@ export async function initDb() {
         ALTER TABLE revisoes ADD COLUMN IF NOT EXISTS inspecoes_ids TEXT;
         ALTER TABLE revisoes ADD COLUMN IF NOT EXISTS horas_motor_na_revisao DOUBLE PRECISION DEFAULT 0;
         ALTER TABLE revisoes ADD COLUMN IF NOT EXISTS horas_helice_na_revisao DOUBLE PRECISION DEFAULT 0;
+        ALTER TABLE revisoes ADD COLUMN IF NOT EXISTS oficina_executante VARCHAR(255);
+        ALTER TABLE revisoes ADD COLUMN IF NOT EXISTS anexos TEXT;
 
         CREATE TABLE IF NOT EXISTS usuarios_oficina (
           id VARCHAR(100) PRIMARY KEY,
@@ -329,9 +340,12 @@ export async function initDb() {
           horas_celula_na_inspecao DOUBLE PRECISION DEFAULT 0,
           horas_motor_na_inspecao DOUBLE PRECISION DEFAULT 0,
           oficina_executante VARCHAR(255),
+          historico TEXT,
           created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
           CONSTRAINT fk_aeronave_insp FOREIGN KEY (aeronave_id) REFERENCES aeronaves(id) ON DELETE CASCADE
         );
+
+        ALTER TABLE inspecoes_periodicas ADD COLUMN IF NOT EXISTS historico TEXT;
 
         CREATE TABLE IF NOT EXISTS cadernetas (
           id VARCHAR(100) PRIMARY KEY,
@@ -648,11 +662,72 @@ export async function deleteVoo(id: string): Promise<void> {
   }
 }
 
+function parseHistoricoArray(raw: any): HistoricoCumprimento[] {
+  if (!raw) return [];
+  try {
+    const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((h: any) => h && (h.data || h.oficinaExecutante))
+      .map((h: any) => ({
+        id: h.id ? String(h.id) : undefined,
+        data: h.data ? String(h.data) : '',
+        horasCelula: h.horasCelula !== undefined && h.horasCelula !== null ? Number(h.horasCelula) : undefined,
+        horasMotor: h.horasMotor !== undefined && h.horasMotor !== null ? Number(h.horasMotor) : undefined,
+        horasHelice: h.horasHelice !== undefined && h.horasHelice !== null ? Number(h.horasHelice) : undefined,
+        oficinaExecutante: h.oficinaExecutante ? String(h.oficinaExecutante) : undefined,
+        origem: h.origem || undefined,
+        revisaoId: h.revisaoId ? String(h.revisaoId) : undefined,
+        descricao: h.descricao ? String(h.descricao) : undefined,
+        registradoEm: h.registradoEm ? String(h.registradoEm) : undefined
+      }));
+  } catch {
+    return [];
+  }
+}
+
+function appendHistoricoEntry(
+  existing: HistoricoCumprimento[],
+  entry: HistoricoCumprimento
+): HistoricoCumprimento[] {
+  const cleanData = String(entry.data || '').trim();
+  const cleanOficina = String(entry.oficinaExecutante || '').trim();
+  if (!cleanData && !cleanOficina) return existing;
+
+  const duplicate = existing.some(
+    (h) =>
+      String(h.data || '').trim() === cleanData &&
+      String(h.oficinaExecutante || '').trim().toLowerCase() === cleanOficina.toLowerCase() &&
+      String(h.revisaoId || '') === String(entry.revisaoId || '')
+  );
+  if (duplicate) return existing;
+
+  const newItem: HistoricoCumprimento = {
+    ...entry,
+    id: entry.id || `hist_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    data: cleanData,
+    oficinaExecutante: cleanOficina || undefined,
+    registradoEm: entry.registradoEm || new Date().toISOString()
+  };
+
+  return [...existing, newItem].sort((a, b) => {
+    const da = a.data || '';
+    const db = b.data || '';
+    if (da !== db) return db.localeCompare(da);
+    return (b.registradoEm || '').localeCompare(a.registradoEm || '');
+  });
+}
+
 // COMPONENTES CONTROLADOS
 export async function getComponentes(aeronaveId?: string): Promise<ComponenteControlado[]> {
   try {
     const p = checkPool();
-    let query = 'SELECT * FROM componentes';
+    let query = `SELECT id, aeronave_id, nome, part_number, serial_number, limite_horas, limite_dias,
+      horas_instalacao, horas_instalacao_motor, horas_instalacao_helice, data_instalacao,
+      ultima_revisao_horas, ultima_revisao_data, nome_anexo,
+      CASE WHEN anexos IS NULL THEN dados_anexo ELSE NULL END AS dados_anexo,
+      anexos, marca, condicao, oficina_executante, sistema, historico, created_at
+      FROM componentes`;
     const params = [];
     if (aeronaveId) {
       query += ' WHERE aeronave_id = $1';
@@ -690,13 +765,14 @@ export async function getComponentes(aeronaveId?: string): Promise<ComponenteCon
         dataInstalacao: row.data_instalacao,
         ultimaRevisaoHoras: Number(row.ultima_revisao_horas),
         ultimaRevisaoData: row.ultima_revisao_data,
-        nomeAnexo: row.nome_anexo || (anexosList[0]?.nome ?? undefined),
-        dadosAnexo: row.dados_anexo || (anexosList[0]?.dados ?? undefined),
+        nomeAnexo: anexosList.length > 0 ? undefined : (row.nome_anexo || undefined),
+        dadosAnexo: anexosList.length > 0 ? undefined : (row.dados_anexo || undefined),
         anexos: anexosList,
         marca: row.marca || undefined,
         condicao: (row.condicao as 'novo' | 'overhaul') || undefined,
         oficinaExecutante: row.oficina_executante || undefined,
         sistema: (row.sistema as 'celula' | 'motor' | 'helice') || 'celula',
+        historico: parseHistoricoArray(row.historico),
         created_at: row.created_at
       };
     });
@@ -709,24 +785,27 @@ export async function getComponentes(aeronaveId?: string): Promise<ComponenteCon
 export async function addComponente(comp: ComponenteControlado): Promise<ComponenteControlado> {
   try {
     const p = checkPool();
-    const { id, aeronaveId, nome, partNumber, serialNumber, limiteHoras, limiteDias, horasInstalacao, horasInstalacaoMotor, horasInstalacaoHelice, dataInstalacao, ultimaRevisaoHoras, ultimaRevisaoData, nomeAnexo, dadosAnexo, anexos, marca, condicao, oficinaExecutante, sistema } = comp;
+    const { id, aeronaveId, nome, partNumber, serialNumber, limiteHoras, limiteDias, horasInstalacao, horasInstalacaoMotor, horasInstalacaoHelice, dataInstalacao, ultimaRevisaoHoras, ultimaRevisaoData, nomeAnexo, dadosAnexo, anexos, marca, condicao, oficinaExecutante, sistema, historico } = comp;
     const anexosList = Array.isArray(anexos)
       ? anexos.filter(a => a && a.nome && a.dados)
       : (nomeAnexo && dadosAnexo ? [{ nome: nomeAnexo, dados: dadosAnexo }] : []);
     const primaryNome = anexosList[0]?.nome || null;
     const primaryDados = anexosList[0]?.dados || null;
     const anexosJson = anexosList.length > 0 ? JSON.stringify(anexosList) : null;
+    const historicoList = parseHistoricoArray(historico);
+    const historicoJson = historicoList.length > 0 ? JSON.stringify(historicoList) : null;
 
     await p.query(
-      `INSERT INTO componentes (id, aeronave_id, nome, part_number, serial_number, limite_horas, limite_dias, horas_instalacao, horas_instalacao_motor, horas_instalacao_helice, data_instalacao, ultima_revisao_horas, ultima_revisao_data, nome_anexo, dados_anexo, anexos, marca, condicao, oficina_executante, sistema)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)`,
-      [id, aeronaveId, nome, partNumber, serialNumber, limiteHoras, limiteDias, horasInstalacao, horasInstalacaoMotor || 0, horasInstalacaoHelice || 0, dataInstalacao, ultimaRevisaoHoras, ultimaRevisaoData, primaryNome, primaryDados, anexosJson, marca || null, condicao || null, oficinaExecutante || null, sistema || 'celula']
+      `INSERT INTO componentes (id, aeronave_id, nome, part_number, serial_number, limite_horas, limite_dias, horas_instalacao, horas_instalacao_motor, horas_instalacao_helice, data_instalacao, ultima_revisao_horas, ultima_revisao_data, nome_anexo, dados_anexo, anexos, marca, condicao, oficina_executante, sistema, historico)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)`,
+      [id, aeronaveId, nome, partNumber, serialNumber, limiteHoras, limiteDias, horasInstalacao, horasInstalacaoMotor || 0, horasInstalacaoHelice || 0, dataInstalacao, ultimaRevisaoHoras, ultimaRevisaoData, primaryNome, primaryDados, anexosJson, marca || null, condicao || null, oficinaExecutante || null, sistema || 'celula', historicoJson]
     );
     return {
       ...comp,
       anexos: anexosList,
       nomeAnexo: primaryNome || undefined,
-      dadosAnexo: primaryDados || undefined
+      dadosAnexo: primaryDados || undefined,
+      historico: historicoList
     };
   } catch (err: any) {
     setDbConnectionError('Erro ao adicionar componente: ' + err.message);
@@ -737,7 +816,7 @@ export async function addComponente(comp: ComponenteControlado): Promise<Compone
 export async function updateComponente(comp: ComponenteControlado): Promise<ComponenteControlado> {
   try {
     const p = checkPool();
-    const { id, aeronaveId, nome, partNumber, serialNumber, limiteHoras, limiteDias, horasInstalacao, horasInstalacaoMotor, horasInstalacaoHelice, dataInstalacao, ultimaRevisaoHoras, ultimaRevisaoData, nomeAnexo, dadosAnexo, anexos, marca, condicao, oficinaExecutante, sistema } = comp;
+    const { id, aeronaveId, nome, partNumber, serialNumber, limiteHoras, limiteDias, horasInstalacao, horasInstalacaoMotor, horasInstalacaoHelice, dataInstalacao, ultimaRevisaoHoras, ultimaRevisaoData, nomeAnexo, dadosAnexo, anexos, marca, condicao, oficinaExecutante, sistema, historico } = comp;
     const anexosList = Array.isArray(anexos)
       ? anexos.filter(a => a && a.nome && a.dados)
       : (nomeAnexo && dadosAnexo ? [{ nome: nomeAnexo, dados: dadosAnexo }] : []);
@@ -745,15 +824,43 @@ export async function updateComponente(comp: ComponenteControlado): Promise<Comp
     const primaryDados = anexosList[0]?.dados || null;
     const anexosJson = anexosList.length > 0 ? JSON.stringify(anexosList) : null;
 
+    const existingRes = await p.query(
+      'SELECT sistema, data_instalacao, ultima_revisao_data, horas_instalacao, horas_instalacao_motor, horas_instalacao_helice, oficina_executante, historico FROM componentes WHERE id = $1',
+      [id]
+    );
+    const prevRow = existingRes.rows[0];
+    let historicoList = Array.isArray(historico)
+      ? parseHistoricoArray(historico)
+      : parseHistoricoArray(prevRow?.historico);
+
+    if (prevRow) {
+      const prevData = prevRow.ultima_revisao_data || prevRow.data_instalacao || '';
+      const newData = ultimaRevisaoData || dataInstalacao || '';
+      if (prevData && newData && newData > prevData) {
+        const prevSis = prevRow.sistema || 'celula';
+        historicoList = appendHistoricoEntry(historicoList, {
+          data: prevData,
+          horasCelula: Number(prevRow.horas_instalacao || 0),
+          horasMotor: prevSis === 'motor' ? Number(prevRow.horas_instalacao_motor || 0) : undefined,
+          horasHelice: prevSis === 'helice' ? Number(prevRow.horas_instalacao_helice || 0) : undefined,
+          oficinaExecutante: prevRow.oficina_executante || undefined,
+          origem: 'edicao',
+          descricao: 'Cumprimento anterior'
+        });
+      }
+    }
+    const historicoJson = historicoList.length > 0 ? JSON.stringify(historicoList) : null;
+
     await p.query(
-      `UPDATE componentes SET aeronave_id = $1, nome = $2, part_number = $3, serial_number = $4, limite_horas = $5, limite_dias = $6, horas_instalacao = $7, horas_instalacao_motor = $8, horas_instalacao_helice = $9, data_instalacao = $10, ultima_revisao_horas = $11, ultima_revisao_data = $12, nome_anexo = $13, dados_anexo = $14, anexos = $15, marca = $16, condicao = $17, oficina_executante = $18, sistema = $19 WHERE id = $20`,
-      [aeronaveId, nome, partNumber, serialNumber, limiteHoras, limiteDias, horasInstalacao, horasInstalacaoMotor || 0, horasInstalacaoHelice || 0, dataInstalacao, ultimaRevisaoHoras, ultimaRevisaoData, primaryNome, primaryDados, anexosJson, marca || null, condicao || null, oficinaExecutante || null, sistema || 'celula', id]
+      `UPDATE componentes SET aeronave_id = $1, nome = $2, part_number = $3, serial_number = $4, limite_horas = $5, limite_dias = $6, horas_instalacao = $7, horas_instalacao_motor = $8, horas_instalacao_helice = $9, data_instalacao = $10, ultima_revisao_horas = $11, ultima_revisao_data = $12, nome_anexo = $13, dados_anexo = $14, anexos = $15, marca = $16, condicao = $17, oficina_executante = $18, sistema = $19, historico = $20 WHERE id = $21`,
+      [aeronaveId, nome, partNumber, serialNumber, limiteHoras, limiteDias, horasInstalacao, horasInstalacaoMotor || 0, horasInstalacaoHelice || 0, dataInstalacao, ultimaRevisaoHoras, ultimaRevisaoData, primaryNome, primaryDados, anexosJson, marca || null, condicao || null, oficinaExecutante || null, sistema || 'celula', historicoJson, id]
     );
     return {
       ...comp,
       anexos: anexosList,
       nomeAnexo: primaryNome || undefined,
-      dadosAnexo: primaryDados || undefined
+      dadosAnexo: primaryDados || undefined,
+      historico: historicoList
     };
   } catch (err: any) {
     setDbConnectionError('Erro ao atualizar componente: ' + err.message);
@@ -785,10 +892,57 @@ function parseIdArray(raw: any): string[] {
   return [];
 }
 
+function parseAnexosArray(raw: any, legacyNome?: any, legacyDados?: any): AnexoComponente[] {
+  let list: AnexoComponente[] = [];
+  if (raw) {
+    try {
+      const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+      if (Array.isArray(parsed)) {
+        list = parsed.filter((a: any) => a && a.nome && a.dados).map((a: any) => ({ nome: String(a.nome), dados: String(a.dados) }));
+      }
+    } catch {
+      list = [];
+    }
+  }
+  if (legacyNome && legacyDados) {
+    const exists = list.some((a) => a.nome === legacyNome && a.dados === legacyDados);
+    if (!exists) {
+      list.unshift({ nome: String(legacyNome), dados: String(legacyDados) });
+    }
+  }
+  return list;
+}
+
+function mapRevisaoRow(row: any): RevisaoLaudo {
+  const anexosList = parseAnexosArray(row.anexos, row.nome_anexo, row.dados_anexo);
+  return {
+    id: row.id,
+    aeronaveId: row.aeronave_id,
+    componenteId: row.componente_id || undefined,
+    componentesIds: parseIdArray(row.componentes_ids),
+    inspecoesIds: parseIdArray(row.inspecoes_ids),
+    data: row.data,
+    horasNaRevisao: Number(row.horas_na_revisao),
+    horasMotorNaRevisao: row.horas_motor_na_revisao !== null && row.horas_motor_na_revisao !== undefined ? Number(row.horas_motor_na_revisao) : undefined,
+    horasHeliceNaRevisao: row.horas_helice_na_revisao !== null && row.horas_helice_na_revisao !== undefined ? Number(row.horas_helice_na_revisao) : undefined,
+    oficinaExecutante: row.oficina_executante || undefined,
+    descricao: row.descricao,
+    tipo: row.tipo as any,
+    nomeAnexo: anexosList.length > 0 ? undefined : (row.nome_anexo || undefined),
+    dadosAnexo: anexosList.length > 0 ? undefined : (row.dados_anexo || undefined),
+    anexos: anexosList,
+    created_at: row.created_at
+  };
+}
+
 export async function getRevisoes(aeronaveId?: string): Promise<RevisaoLaudo[]> {
   try {
     const p = checkPool();
-    let query = 'SELECT * FROM revisoes';
+    let query = `SELECT id, aeronave_id, componente_id, componentes_ids, inspecoes_ids, data,
+      horas_na_revisao, horas_motor_na_revisao, horas_helice_na_revisao, oficina_executante, descricao, tipo,
+      nome_anexo, CASE WHEN anexos IS NULL THEN dados_anexo ELSE NULL END AS dados_anexo,
+      anexos, created_at
+      FROM revisoes`;
     const params = [];
     if (aeronaveId) {
       query += ' WHERE aeronave_id = $1';
@@ -796,22 +950,7 @@ export async function getRevisoes(aeronaveId?: string): Promise<RevisaoLaudo[]> 
     }
     query += ' ORDER BY data DESC, created_at DESC';
     const res = await p.query(query, params);
-    return res.rows.map(row => ({
-      id: row.id,
-      aeronaveId: row.aeronave_id,
-      componenteId: row.componente_id || undefined,
-      componentesIds: parseIdArray(row.componentes_ids),
-      inspecoesIds: parseIdArray(row.inspecoes_ids),
-      data: row.data,
-      horasNaRevisao: Number(row.horas_na_revisao),
-      horasMotorNaRevisao: row.horas_motor_na_revisao !== null && row.horas_motor_na_revisao !== undefined ? Number(row.horas_motor_na_revisao) : undefined,
-      horasHeliceNaRevisao: row.horas_helice_na_revisao !== null && row.horas_helice_na_revisao !== undefined ? Number(row.horas_helice_na_revisao) : undefined,
-      descricao: row.descricao,
-      tipo: row.tipo as any,
-      nomeAnexo: row.nome_anexo || undefined,
-      dadosAnexo: row.dados_anexo || undefined,
-      created_at: row.created_at
-    }));
+    return res.rows.map(mapRevisaoRow);
   } catch (err: any) {
     setDbConnectionError('Erro na consulta de revisões: ' + err.message);
     throw err;
@@ -819,8 +958,9 @@ export async function getRevisoes(aeronaveId?: string): Promise<RevisaoLaudo[]> 
 }
 
 export async function addRevisao(rev: RevisaoLaudo): Promise<RevisaoLaudo> {
+  const p = checkPool();
+  const client = await p.connect();
   try {
-    const p = checkPool();
     const {
       id,
       aeronaveId,
@@ -831,11 +971,15 @@ export async function addRevisao(rev: RevisaoLaudo): Promise<RevisaoLaudo> {
       horasNaRevisao,
       horasMotorNaRevisao,
       horasHeliceNaRevisao,
+      oficinaExecutante,
       descricao,
       tipo,
       nomeAnexo,
-      dadosAnexo
+      dadosAnexo,
+      anexos
     } = rev;
+
+    const oficinaClean = oficinaExecutante ? String(oficinaExecutante).trim() : '';
 
     const compIdsList = Array.from(
       new Set([
@@ -847,7 +991,14 @@ export async function addRevisao(rev: RevisaoLaudo): Promise<RevisaoLaudo> {
       new Set((Array.isArray(inspecoesIds) ? inspecoesIds : []).map((x) => String(x || '').trim()).filter(Boolean))
     );
 
-    const aeroRes = await p.query('SELECT horas_totais, horas_motor, horas_helice FROM aeronaves WHERE id = $1', [aeronaveId]);
+    const revAnexosList = parseAnexosArray(anexos, nomeAnexo, dadosAnexo);
+    const primaryRevNome = revAnexosList[0]?.nome || null;
+    const primaryRevDados = revAnexosList[0]?.dados || null;
+    const revAnexosJson = revAnexosList.length > 0 ? JSON.stringify(revAnexosList) : null;
+
+    await client.query('BEGIN');
+
+    const aeroRes = await client.query('SELECT horas_totais, horas_motor, horas_helice FROM aeronaves WHERE id = $1', [aeronaveId]);
     const aeroRow = aeroRes.rows[0];
     const horasCelulaAtual = Number(horasNaRevisao ?? aeroRow?.horas_totais ?? 0);
     const horasMotorAtual = Number(
@@ -865,9 +1016,9 @@ export async function addRevisao(rev: RevisaoLaudo): Promise<RevisaoLaudo> {
         : horasCelulaAtual
     );
 
-    await p.query(
-      `INSERT INTO revisoes (id, aeronave_id, componente_id, componentes_ids, inspecoes_ids, data, horas_na_revisao, horas_motor_na_revisao, horas_helice_na_revisao, descricao, tipo, nome_anexo, dados_anexo)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+    await client.query(
+      `INSERT INTO revisoes (id, aeronave_id, componente_id, componentes_ids, inspecoes_ids, data, horas_na_revisao, horas_motor_na_revisao, horas_helice_na_revisao, oficina_executante, descricao, tipo, nome_anexo, dados_anexo, anexos)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
       [
         id,
         aeronaveId,
@@ -878,17 +1029,21 @@ export async function addRevisao(rev: RevisaoLaudo): Promise<RevisaoLaudo> {
         horasCelulaAtual,
         horasMotorAtual,
         horasHeliceAtual,
+        oficinaClean || null,
         descricao,
         tipo,
-        nomeAnexo || null,
-        dadosAnexo || null
+        primaryRevNome,
+        primaryRevDados,
+        revAnexosJson
       ]
     );
 
-    // Atualiza cumprimento de todos os componentes selecionados (revisão única ou renovação CVA)
+    // Atualiza cumprimento de todos os componentes selecionados preservando o histórico anterior
     for (const targetCompId of compIdsList) {
-      const compRes = await p.query(
-        'SELECT sistema, nome_anexo, dados_anexo, anexos FROM componentes WHERE id = $1',
+      const compRes = await client.query(
+        `SELECT sistema, data_instalacao, ultima_revisao_data, horas_instalacao, horas_instalacao_motor,
+                horas_instalacao_helice, oficina_executante, historico, nome_anexo, dados_anexo, anexos
+         FROM componentes WHERE id = $1`,
         [targetCompId]
       );
       if (compRes.rows.length === 0) continue;
@@ -896,27 +1051,30 @@ export async function addRevisao(rev: RevisaoLaudo): Promise<RevisaoLaudo> {
       const sistemaComp = compRow?.sistema || 'celula';
       const horasAeroCelula = aeroRow ? Number(aeroRow.horas_totais || horasCelulaAtual) : horasCelulaAtual;
 
-      let anexosList: { nome: string; dados: string }[] = [];
-      if (compRow?.anexos) {
-        try {
-          const parsed = typeof compRow.anexos === 'string' ? JSON.parse(compRow.anexos) : compRow.anexos;
-          if (Array.isArray(parsed)) {
-            anexosList = parsed.filter((a: any) => a && a.nome && a.dados);
-          }
-        } catch {
-          anexosList = [];
-        }
+      let histList = parseHistoricoArray(compRow?.historico);
+      const prevData = compRow?.ultima_revisao_data || compRow?.data_instalacao || '';
+      const prevOficina = compRow?.oficina_executante ? String(compRow.oficina_executante).trim() : '';
+      if (prevData || prevOficina) {
+        histList = appendHistoricoEntry(histList, {
+          data: prevData,
+          horasCelula: Number(compRow?.horas_instalacao || 0),
+          horasMotor: sistemaComp === 'motor' ? Number(compRow?.horas_instalacao_motor || 0) : undefined,
+          horasHelice: sistemaComp === 'helice' ? Number(compRow?.horas_instalacao_helice || 0) : undefined,
+          oficinaExecutante: prevOficina || undefined,
+          origem: 'cadastro',
+          descricao: prevData === compRow?.data_instalacao ? 'Registro / instalação anterior' : 'Revisão / cumprimento anterior'
+        });
       }
-      if (anexosList.length === 0 && compRow?.nome_anexo && compRow?.dados_anexo) {
-        anexosList = [{ nome: compRow.nome_anexo, dados: compRow.dados_anexo }];
-      }
+      const histJson = histList.length > 0 ? JSON.stringify(histList) : null;
+      const nextOficina = oficinaClean || prevOficina || null;
 
-      if (nomeAnexo && dadosAnexo) {
+      const anexosList = parseAnexosArray(compRow?.anexos, compRow?.nome_anexo, compRow?.dados_anexo);
+      for (const novoAnexo of revAnexosList) {
         const alreadyExists = anexosList.some(
-          (a) => a.nome === nomeAnexo && a.dados === dadosAnexo
+          (a) => a.nome === novoAnexo.nome && a.dados === novoAnexo.dados
         );
         if (!alreadyExists) {
-          anexosList.push({ nome: nomeAnexo, dados: dadosAnexo });
+          anexosList.push(novoAnexo);
         }
       }
 
@@ -925,34 +1083,69 @@ export async function addRevisao(rev: RevisaoLaudo): Promise<RevisaoLaudo> {
       const anexosJson = anexosList.length > 0 ? JSON.stringify(anexosList) : null;
 
       if (sistemaComp === 'motor') {
-        await p.query(
-          `UPDATE componentes SET horas_instalacao = $1, horas_instalacao_motor = $2, ultima_revisao_horas = 0, ultima_revisao_data = $3, nome_anexo = $4, dados_anexo = $5, anexos = $6 WHERE id = $7`,
-          [tipo === 'cva' ? horasCelulaAtual : horasAeroCelula, horasMotorAtual, data, primaryNome, primaryDados, anexosJson, targetCompId]
+        await client.query(
+          `UPDATE componentes
+           SET horas_instalacao = $1, horas_instalacao_motor = $2, ultima_revisao_horas = 0, ultima_revisao_data = $3,
+               oficina_executante = $4, historico = $5, nome_anexo = $6, dados_anexo = $7, anexos = $8
+           WHERE id = $9`,
+          [tipo === 'cva' ? horasCelulaAtual : horasAeroCelula, horasMotorAtual, data, nextOficina, histJson, primaryNome, primaryDados, anexosJson, targetCompId]
         );
       } else if (sistemaComp === 'helice') {
-        await p.query(
-          `UPDATE componentes SET horas_instalacao = $1, horas_instalacao_helice = $2, ultima_revisao_horas = 0, ultima_revisao_data = $3, nome_anexo = $4, dados_anexo = $5, anexos = $6 WHERE id = $7`,
-          [tipo === 'cva' ? horasCelulaAtual : horasAeroCelula, horasHeliceAtual, data, primaryNome, primaryDados, anexosJson, targetCompId]
+        await client.query(
+          `UPDATE componentes
+           SET horas_instalacao = $1, horas_instalacao_helice = $2, ultima_revisao_horas = 0, ultima_revisao_data = $3,
+               oficina_executante = $4, historico = $5, nome_anexo = $6, dados_anexo = $7, anexos = $8
+           WHERE id = $9`,
+          [tipo === 'cva' ? horasCelulaAtual : horasAeroCelula, horasHeliceAtual, data, nextOficina, histJson, primaryNome, primaryDados, anexosJson, targetCompId]
         );
       } else {
-        await p.query(
-          `UPDATE componentes SET horas_instalacao = $1, ultima_revisao_horas = 0, ultima_revisao_data = $2, nome_anexo = $3, dados_anexo = $4, anexos = $5 WHERE id = $6`,
-          [horasCelulaAtual, data, primaryNome, primaryDados, anexosJson, targetCompId]
+        await client.query(
+          `UPDATE componentes
+           SET horas_instalacao = $1, ultima_revisao_horas = 0, ultima_revisao_data = $2,
+               oficina_executante = $3, historico = $4, nome_anexo = $5, dados_anexo = $6, anexos = $7
+           WHERE id = $8`,
+          [horasCelulaAtual, data, nextOficina, histJson, primaryNome, primaryDados, anexosJson, targetCompId]
         );
       }
     }
 
-    // Atualiza cumprimento de todas as inspeções periódicas selecionadas (ex: Renovação de CVA)
+    // Atualiza cumprimento de todas as inspeções periódicas selecionadas preservando o histórico anterior
     for (const targetInspId of inspIdsList) {
-      await p.query(
+      const inspRes = await client.query(
+        'SELECT sistema, data_realizacao, horas_celula_na_inspecao, horas_motor_na_inspecao, oficina_executante, historico FROM inspecoes_periodicas WHERE id = $1',
+        [targetInspId]
+      );
+      if (inspRes.rows.length === 0) continue;
+      const inspRow = inspRes.rows[0];
+      let inspHist = parseHistoricoArray(inspRow?.historico);
+      const prevInspData = inspRow?.data_realizacao || '';
+      const prevInspOficina = inspRow?.oficina_executante ? String(inspRow.oficina_executante).trim() : '';
+      if (prevInspData || prevInspOficina) {
+        inspHist = appendHistoricoEntry(inspHist, {
+          data: prevInspData,
+          horasCelula: Number(inspRow?.horas_celula_na_inspecao || 0),
+          horasMotor: inspRow?.sistema === 'motor' ? Number(inspRow?.horas_motor_na_inspecao || 0) : undefined,
+          oficinaExecutante: prevInspOficina || undefined,
+          origem: 'cadastro',
+          descricao: 'Cumprimento anterior'
+        });
+      }
+      const inspHistJson = inspHist.length > 0 ? JSON.stringify(inspHist) : null;
+      const nextInspOficina = oficinaClean || prevInspOficina || null;
+
+      await client.query(
         `UPDATE inspecoes_periodicas
          SET data_realizacao = $1,
              horas_celula_na_inspecao = $2,
-             horas_motor_na_inspecao = CASE WHEN sistema = 'motor' THEN $3 ELSE 0 END
-         WHERE id = $4`,
-        [data, horasCelulaAtual, horasMotorAtual, targetInspId]
+             horas_motor_na_inspecao = CASE WHEN sistema = 'motor' THEN $3::double precision ELSE 0::double precision END,
+             oficina_executante = $4,
+             historico = $5
+         WHERE id = $6`,
+        [data, horasCelulaAtual, horasMotorAtual, nextInspOficina, inspHistJson, targetInspId]
       );
     }
+
+    await client.query('COMMIT');
 
     return {
       ...rev,
@@ -961,10 +1154,250 @@ export async function addRevisao(rev: RevisaoLaudo): Promise<RevisaoLaudo> {
       horasNaRevisao: horasCelulaAtual,
       horasMotorNaRevisao: horasMotorAtual,
       horasHeliceNaRevisao: horasHeliceAtual,
+      oficinaExecutante: oficinaClean || undefined,
+      nomeAnexo: primaryRevNome || undefined,
+      dadosAnexo: primaryRevDados || undefined,
+      anexos: revAnexosList
     };
   } catch (err: any) {
+    await client.query('ROLLBACK').catch(() => {});
     setDbConnectionError('Erro ao adicionar revisão: ' + err.message);
     throw err;
+  } finally {
+    client.release();
+  }
+}
+
+export async function updateRevisaoOficina(
+  revisaoId: string,
+  oficinaExecutante: string
+): Promise<RevisaoLaudo> {
+  const p = checkPool();
+  const client = await p.connect();
+  try {
+    const oficinaClean = String(oficinaExecutante || '').trim();
+    if (!oficinaClean) {
+      throw new Error('Informe o nome da oficina executante.');
+    }
+
+    await client.query('BEGIN');
+
+    const revRes = await client.query('SELECT * FROM revisoes WHERE id = $1', [revisaoId]);
+    if (revRes.rows.length === 0) {
+      throw new Error('Registro de revisão/CVA não encontrado.');
+    }
+    const revRow = revRes.rows[0];
+    const prevRevOficina = revRow.oficina_executante ? String(revRow.oficina_executante).trim() : '';
+
+    const updRes = await client.query(
+      'UPDATE revisoes SET oficina_executante = $1 WHERE id = $2 RETURNING *',
+      [oficinaClean, revisaoId]
+    );
+
+    const linkedCompIds = Array.from(
+      new Set([
+        ...parseIdArray(revRow.componentes_ids),
+        ...(revRow.componente_id ? [String(revRow.componente_id)] : []),
+      ])
+    );
+    const linkedInspIds = parseIdArray(revRow.inspecoes_ids);
+
+    for (const compId of linkedCompIds) {
+      const compRes = await client.query(
+        `SELECT sistema, data_instalacao, ultima_revisao_data, horas_instalacao, horas_instalacao_motor,
+                horas_instalacao_helice, oficina_executante, historico
+         FROM componentes WHERE id = $1`,
+        [compId]
+      );
+      if (compRes.rows.length === 0) continue;
+      const compRow = compRes.rows[0];
+      const sis = compRow.sistema || 'celula';
+      let histList = parseHistoricoArray(compRow.historico);
+
+      // Se esta revisão/CVA ainda não tinha oficina cadastrada e o componente não tinha histórico pré-CVA gravado,
+      // preserva no histórico os dados anteriores (ex: data de instalação 18/12/2025 + oficina "Master")
+      if (!prevRevOficina) {
+        const currentOficina = compRow.oficina_executante ? String(compRow.oficina_executante).trim() : '';
+        const prevDateBeforeCva =
+          compRow.ultima_revisao_data && compRow.ultima_revisao_data !== revRow.data
+            ? compRow.ultima_revisao_data
+            : compRow.data_instalacao && compRow.data_instalacao !== revRow.data
+            ? compRow.data_instalacao
+            : '';
+
+        if (
+          (currentOficina && currentOficina.toLowerCase() !== oficinaClean.toLowerCase()) ||
+          (prevDateBeforeCva && histList.length === 0)
+        ) {
+          histList = appendHistoricoEntry(histList, {
+            data: prevDateBeforeCva,
+            horasCelula: Number(compRow.horas_instalacao || 0),
+            horasMotor: sis === 'motor' ? Number(compRow.horas_instalacao_motor || 0) : undefined,
+            horasHelice: sis === 'helice' ? Number(compRow.horas_instalacao_helice || 0) : undefined,
+            oficinaExecutante: currentOficina || undefined,
+            origem: 'cadastro',
+            descricao: revRow.tipo === 'cva' ? 'Registro anterior ao CVA' : 'Registro anterior à revisão'
+          });
+        }
+      }
+
+      const nextData = revRow.data || compRow.ultima_revisao_data || compRow.data_instalacao || '';
+      await client.query(
+        `UPDATE componentes
+         SET oficina_executante = $1,
+             ultima_revisao_data = $2,
+             historico = $3
+         WHERE id = $4`,
+        [oficinaClean, nextData, histList.length > 0 ? JSON.stringify(histList) : null, compId]
+      );
+    }
+
+    for (const inspId of linkedInspIds) {
+      const inspRes = await client.query(
+        `SELECT sistema, data_realizacao, horas_celula_na_inspecao, horas_motor_na_inspecao,
+                oficina_executante, historico
+         FROM inspecoes_periodicas WHERE id = $1`,
+        [inspId]
+      );
+      if (inspRes.rows.length === 0) continue;
+      const inspRow = inspRes.rows[0];
+      let inspHist = parseHistoricoArray(inspRow.historico);
+
+      if (!prevRevOficina) {
+        const currentInspOficina = inspRow.oficina_executante ? String(inspRow.oficina_executante).trim() : '';
+        const prevInspDateBeforeCva =
+          inspRow.data_realizacao && inspRow.data_realizacao !== revRow.data
+            ? inspRow.data_realizacao
+            : '';
+        const alreadyHasWorkshopInHist =
+          currentInspOficina &&
+          inspHist.some(
+            (h) => (h.oficinaExecutante || '').trim().toLowerCase() === currentInspOficina.toLowerCase()
+          );
+
+        if (
+          prevInspDateBeforeCva ||
+          (currentInspOficina &&
+            currentInspOficina.toLowerCase() !== oficinaClean.toLowerCase() &&
+            !alreadyHasWorkshopInHist)
+        ) {
+          inspHist = appendHistoricoEntry(inspHist, {
+            data: prevInspDateBeforeCva,
+            horasCelula: Number(inspRow.horas_celula_na_inspecao || 0),
+            horasMotor: inspRow.sistema === 'motor' ? Number(inspRow.horas_motor_na_inspecao || 0) : undefined,
+            oficinaExecutante: currentInspOficina || undefined,
+            origem: 'cadastro',
+            descricao: prevInspDateBeforeCva
+              ? 'Cumprimento anterior ao CVA'
+              : 'Oficina de cumprimento anterior ao CVA'
+          });
+        }
+      }
+
+      const nextInspData = revRow.data || inspRow.data_realizacao || '';
+      await client.query(
+        `UPDATE inspecoes_periodicas
+         SET oficina_executante = $1,
+             data_realizacao = $2,
+             historico = $3
+         WHERE id = $4`,
+        [oficinaClean, nextInspData, inspHist.length > 0 ? JSON.stringify(inspHist) : null, inspId]
+      );
+    }
+
+    await client.query('COMMIT');
+    return mapRevisaoRow(updRes.rows[0]);
+  } catch (err: any) {
+    await client.query('ROLLBACK').catch(() => {});
+    setDbConnectionError('Erro ao atualizar oficina executante: ' + err.message);
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+export async function appendAnexosRevisao(revisaoId: string, novosAnexos: AnexoComponente[]): Promise<RevisaoLaudo> {
+  const p = checkPool();
+  const client = await p.connect();
+  try {
+    const cleanNovos = Array.isArray(novosAnexos)
+      ? novosAnexos.filter((a) => a && a.nome && a.dados).map((a) => ({ nome: String(a.nome), dados: String(a.dados) }))
+      : [];
+
+    if (cleanNovos.length === 0) {
+      throw new Error('Nenhum arquivo PDF válido enviado.');
+    }
+
+    await client.query('BEGIN');
+
+    const revRes = await client.query('SELECT * FROM revisoes WHERE id = $1', [revisaoId]);
+    if (revRes.rows.length === 0) {
+      throw new Error('Registro de revisão/CVA não encontrado.');
+    }
+    const row = revRes.rows[0];
+    const anexosList = parseAnexosArray(row.anexos, row.nome_anexo, row.dados_anexo);
+
+    for (const novo of cleanNovos) {
+      const exists = anexosList.some((a) => a.nome === novo.nome && a.dados === novo.dados);
+      if (!exists) {
+        anexosList.push(novo);
+      }
+    }
+
+    const primaryNome = row.nome_anexo || anexosList[0]?.nome || null;
+    const primaryDados = row.dados_anexo || anexosList[0]?.dados || null;
+    const anexosJson = JSON.stringify(anexosList);
+
+    const updRes = await client.query(
+      `UPDATE revisoes
+       SET anexos = $1,
+           nome_anexo = COALESCE(nome_anexo, $2),
+           dados_anexo = COALESCE(dados_anexo, $3)
+       WHERE id = $4
+       RETURNING *`,
+      [anexosJson, primaryNome, primaryDados, revisaoId]
+    );
+
+    const linkedCompIds = Array.from(
+      new Set([
+        ...parseIdArray(row.componentes_ids),
+        ...(row.componente_id ? [String(row.componente_id)] : []),
+      ])
+    );
+
+    for (const compId of linkedCompIds) {
+      const compRes = await client.query(
+        'SELECT nome_anexo, dados_anexo, anexos FROM componentes WHERE id = $1',
+        [compId]
+      );
+      if (compRes.rows.length === 0) continue;
+      const compRow = compRes.rows[0];
+      const compAnexos = parseAnexosArray(compRow?.anexos, compRow?.nome_anexo, compRow?.dados_anexo);
+      let changed = false;
+      for (const novo of cleanNovos) {
+        if (!compAnexos.some((a) => a.nome === novo.nome && a.dados === novo.dados)) {
+          compAnexos.push(novo);
+          changed = true;
+        }
+      }
+      if (changed) {
+        const compPrimaryNome = compAnexos[0]?.nome || compRow?.nome_anexo || null;
+        const compPrimaryDados = compAnexos[0]?.dados || compRow?.dados_anexo || null;
+        await client.query(
+          `UPDATE componentes SET nome_anexo = $1, dados_anexo = $2, anexos = $3 WHERE id = $4`,
+          [compPrimaryNome, compPrimaryDados, JSON.stringify(compAnexos), compId]
+        );
+      }
+    }
+
+    await client.query('COMMIT');
+    return mapRevisaoRow(updRes.rows[0]);
+  } catch (err: any) {
+    await client.query('ROLLBACK').catch(() => {});
+    setDbConnectionError('Erro ao anexar PDF na revisão/CVA: ' + err.message);
+    throw err;
+  } finally {
+    client.release();
   }
 }
 
@@ -1202,6 +1635,7 @@ export async function getInspecoesPeriodicas(aeronaveId?: string): Promise<Inspe
       horasCelulaNaInspecao: Number(row.horas_celula_na_inspecao || 0),
       horasMotorNaInspecao: row.horas_motor_na_inspecao !== null && row.horas_motor_na_inspecao !== undefined ? Number(row.horas_motor_na_inspecao) : 0,
       oficinaExecutante: row.oficina_executante || undefined,
+      historico: parseHistoricoArray(row.historico),
       created_at: row.created_at
     }));
   } catch (err: any) {
@@ -1225,12 +1659,16 @@ export async function addInspecaoPeriodica(insp: InspecaoPeriodica): Promise<Ins
       dataRealizacao,
       horasCelulaNaInspecao,
       horasMotorNaInspecao,
-      oficinaExecutante
+      oficinaExecutante,
+      historico
     } = insp;
 
+    const historicoList = parseHistoricoArray(historico);
+    const historicoJson = historicoList.length > 0 ? JSON.stringify(historicoList) : null;
+
     await p.query(
-      `INSERT INTO inspecoes_periodicas (id, aeronave_id, nome, sistema, conteudo, observacao, limite_horas, limite_dias, data_realizacao, horas_celula_na_inspecao, horas_motor_na_inspecao, oficina_executante)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+      `INSERT INTO inspecoes_periodicas (id, aeronave_id, nome, sistema, conteudo, observacao, limite_horas, limite_dias, data_realizacao, horas_celula_na_inspecao, horas_motor_na_inspecao, oficina_executante, historico)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
       [
         id,
         aeronaveId,
@@ -1243,10 +1681,11 @@ export async function addInspecaoPeriodica(insp: InspecaoPeriodica): Promise<Ins
         dataRealizacao || '',
         horasCelulaNaInspecao || 0,
         sistema === 'motor' ? (horasMotorNaInspecao || 0) : 0,
-        oficinaExecutante || null
+        oficinaExecutante || null,
+        historicoJson
       ]
     );
-    return insp;
+    return { ...insp, historico: historicoList };
   } catch (err: any) {
     setDbConnectionError('Erro ao adicionar inspeção periódica: ' + err.message);
     throw err;
@@ -1268,11 +1707,37 @@ export async function updateInspecaoPeriodica(insp: InspecaoPeriodica): Promise<
       dataRealizacao,
       horasCelulaNaInspecao,
       horasMotorNaInspecao,
-      oficinaExecutante
+      oficinaExecutante,
+      historico
     } = insp;
 
+    const existingRes = await p.query(
+      'SELECT sistema, data_realizacao, horas_celula_na_inspecao, horas_motor_na_inspecao, oficina_executante, historico FROM inspecoes_periodicas WHERE id = $1',
+      [id]
+    );
+    const prevRow = existingRes.rows[0];
+    let historicoList = Array.isArray(historico)
+      ? parseHistoricoArray(historico)
+      : parseHistoricoArray(prevRow?.historico);
+
+    if (prevRow) {
+      const prevData = prevRow.data_realizacao || '';
+      const newData = dataRealizacao || '';
+      if (prevData && newData && newData > prevData) {
+        historicoList = appendHistoricoEntry(historicoList, {
+          data: prevData,
+          horasCelula: Number(prevRow.horas_celula_na_inspecao || 0),
+          horasMotor: prevRow.sistema === 'motor' ? Number(prevRow.horas_motor_na_inspecao || 0) : undefined,
+          oficinaExecutante: prevRow.oficina_executante || undefined,
+          origem: 'edicao',
+          descricao: 'Cumprimento anterior'
+        });
+      }
+    }
+    const historicoJson = historicoList.length > 0 ? JSON.stringify(historicoList) : null;
+
     await p.query(
-      `UPDATE inspecoes_periodicas SET aeronave_id = $1, nome = $2, sistema = $3, conteudo = $4, observacao = $5, limite_horas = $6, limite_dias = $7, data_realizacao = $8, horas_celula_na_inspecao = $9, horas_motor_na_inspecao = $10, oficina_executante = $11 WHERE id = $12`,
+      `UPDATE inspecoes_periodicas SET aeronave_id = $1, nome = $2, sistema = $3, conteudo = $4, observacao = $5, limite_horas = $6, limite_dias = $7, data_realizacao = $8, horas_celula_na_inspecao = $9, horas_motor_na_inspecao = $10, oficina_executante = $11, historico = $12 WHERE id = $13`,
       [
         aeronaveId,
         nome,
@@ -1285,10 +1750,11 @@ export async function updateInspecaoPeriodica(insp: InspecaoPeriodica): Promise<
         horasCelulaNaInspecao || 0,
         sistema === 'motor' ? (horasMotorNaInspecao || 0) : 0,
         oficinaExecutante || null,
+        historicoJson,
         id
       ]
     );
-    return insp;
+    return { ...insp, historico: historicoList };
   } catch (err: any) {
     setDbConnectionError('Erro ao atualizar inspeção periódica: ' + err.message);
     throw err;

@@ -238,14 +238,16 @@ export default function App() {
           fetch(`/api/revisoes?aeronaveId=${aero.id}`),
           fetch(`/api/cadernetas?aeronaveId=${aero.id}`),
         ]);
-        if (compRes.ok && inspRes.ok && voosRes.ok && revRes.ok) {
+        const isJsonOk = (res: Response) =>
+          res.ok && (res.headers.get('content-type') || '').toLowerCase().includes('application/json');
+        if (isJsonOk(compRes) && isJsonOk(inspRes) && isJsonOk(voosRes) && isJsonOk(revRes)) {
           const [componentes, inspecoes, voos, revisoes] = await Promise.all([
             compRes.json(),
             inspRes.json(),
             voosRes.json(),
             revRes.json(),
           ]);
-          const cadernetas = cadRes.ok ? await cadRes.json() : [];
+          const cadernetas = isJsonOk(cadRes) ? await cadRes.json() : [];
           await saveAeronaveDetailCache(aero.id, {
             componentes,
             inspecoes,

@@ -4,7 +4,7 @@
  */
 
 import React, { useState, useEffect, useCallback } from 'react';
-import { Aeronave, Cliente, HistoricoVoo, ComponenteControlado, InspecaoPeriodica, RevisaoLaudo, AnexoComponente, Caderneta } from '../types';
+import { Aeronave, Cliente, HistoricoVoo, ComponenteControlado, InspecaoPeriodica, RevisaoLaudo, AnexoComponente, Caderneta, HistoricoCumprimento } from '../types';
 import { calcularAlerta, calcularTodosAlertas, calcularAlertaInspecao, calcularTodosAlertasInspecoes, formatDataBR, obterDataHojeISO } from '../utils';
 import {
   getAeronaveDetailCache,
@@ -40,6 +40,8 @@ import {
   CloudUpload,
   BookOpen
 } from 'lucide-react';
+
+const MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024; // 50MB
 
 interface AeronaveDetailProps {
   aeronave: Aeronave;
@@ -138,6 +140,7 @@ export default function AeronaveDetail({
   const [compUltimaRevisaoHoras, setCompUltimaRevisaoHoras] = useState(0);
   const [compUltimaRevisaoData, setCompUltimaRevisaoData] = useState(new Date().toISOString().split('T')[0]);
   const [compAttachments, setCompAttachments] = useState<AnexoComponente[]>([]);
+  const [compError, setCompError] = useState<string | null>(null);
   const [compMarca, setCompMarca] = useState('');
   const [compOficinaExecutante, setCompOficinaExecutante] = useState('');
   const [compCondicao, setCompCondicao] = useState<'novo' | 'overhaul'>('novo');
@@ -170,14 +173,20 @@ export default function AeronaveDetail({
   const [revHorasHelice, setRevHorasHelice] = useState(aeronave.horasHelice || 0);
   const [revTipo, setRevTipo] = useState<'preventiva' | 'corretiva' | 'periodica' | 'cva'>('periodica');
   const [revDescricao, setRevDescricao] = useState('');
+  const [revOficina, setRevOficina] = useState('');
   const [revComponenteId, setRevComponenteId] = useState<string>('');
   const [revCvaCompIds, setRevCvaCompIds] = useState<string[]>([]);
   const [revCvaInspIds, setRevCvaInspIds] = useState<string[]>([]);
   const [cvaCompSearch, setCvaCompSearch] = useState('');
   const [cvaInspSearch, setCvaInspSearch] = useState('');
   const [revSaving, setRevSaving] = useState(false);
-  const [attachmentName, setAttachmentName] = useState('');
-  const [attachmentData, setAttachmentData] = useState('');
+  const [revError, setRevError] = useState<string | null>(null);
+  const [revListError, setRevListError] = useState<string | null>(null);
+  const [addingPdfRevId, setAddingPdfRevId] = useState<string | null>(null);
+  const [editingOficinaRevId, setEditingOficinaRevId] = useState<string | null>(null);
+  const [editingOficinaValue, setEditingOficinaValue] = useState('');
+  const [savingOficinaRevId, setSavingOficinaRevId] = useState<string | null>(null);
+  const [revAttachments, setRevAttachments] = useState<AnexoComponente[]>([]);
 
   // Formulário: Cadernetas (Célula, Motor, Hélice)
   const [isCadFormOpen, setIsCadFormOpen] = useState(false);
@@ -231,14 +240,17 @@ export default function AeronaveDetail({
         fetch(`/api/cadernetas?aeronaveId=${aeronave.id}`)
       ]);
       
-      if (compRes.ok && inspRes.ok && voosRes.ok && revRes.ok) {
+      const isJsonOk = (res: Response) =>
+        res.ok && (res.headers.get('content-type') || '').toLowerCase().includes('application/json');
+
+      if (isJsonOk(compRes) && isJsonOk(inspRes) && isJsonOk(voosRes) && isJsonOk(revRes)) {
         const [compData, inspData, voosData, revData] = await Promise.all([
           compRes.json(),
           inspRes.json(),
           voosRes.json(),
           revRes.json(),
         ]);
-        const cadData = cadRes.ok ? await cadRes.json() : [];
+        const cadData = isJsonOk(cadRes) ? await cadRes.json() : [];
 
         setComponentes(compData);
         setInspecoes(inspData);
@@ -259,8 +271,7 @@ export default function AeronaveDetail({
       } else {
         await applyOfflineFallback();
       }
-    } catch (error) {
-      console.error('Erro ao buscar dados na detalhadora (usando cache offline):', error);
+    } catch {
       await applyOfflineFallback();
     } finally {
       setLoading(false);
@@ -526,6 +537,7 @@ export default function AeronaveDetail({
         ? [{ nome: c.nomeAnexo, dados: c.dadosAnexo }]
         : [];
     setCompAttachments(initialAttachments);
+    setCompError(null);
     setCompMarca(c.marca || '');
     setCompOficinaExecutante(c.oficinaExecutante || '');
     setCompCondicao(c.condicao || 'novo');
@@ -544,33 +556,44 @@ export default function AeronaveDetail({
   };
 
   // --- PROCESSAR ANEXO (CONVERSÃO BASE64) ---
-  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+  const handleRevFilesChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []) as File[];
+    if (files.length === 0) return;
 
-    if (file.size > 15 * 1024 * 1024) {
-      alert('O arquivo selecionado excede o limite recomendado de 15MB para transferência.');
-      return;
+    setRevError(null);
+    const oversized = files.filter((f) => f.size > MAX_ATTACHMENT_BYTES);
+    if (oversized.length > 0) {
+      setRevError(`Arquivo(s) acima do limite de 50MB ignorado(s): ${oversized.map((f) => f.name).join(', ')}.`);
     }
 
-    const reader = new FileReader();
-    reader.onload = () => {
-      setAttachmentName(file.name);
-      setAttachmentData(reader.result as string);
-    };
-    reader.readAsDataURL(file);
+    const validFiles = files.filter((f) => f.size <= MAX_ATTACHMENT_BYTES);
+    validFiles.forEach((file) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const data = reader.result as string;
+        setRevAttachments((prev) => [...prev, { nome: file.name, dados: data }]);
+      };
+      reader.readAsDataURL(file);
+    });
+
+    e.target.value = '';
+  };
+
+  const handleRemoveRevAttachment = (index: number) => {
+    setRevAttachments((prev) => prev.filter((_, i) => i !== index));
   };
 
   const handleCompFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files || []) as File[];
     if (files.length === 0) return;
 
-    const oversized = files.filter(f => f.size > 15 * 1024 * 1024);
+    setCompError(null);
+    const oversized = files.filter(f => f.size > MAX_ATTACHMENT_BYTES);
     if (oversized.length > 0) {
-      alert(`O(s) arquivo(s) ${oversized.map(f => f.name).join(', ')} excede(m) o limite recomendado de 15MB por arquivo e foi(ram) ignorado(s).`);
+      setCompError(`O(s) arquivo(s) ${oversized.map(f => f.name).join(', ')} excede(m) o limite de 50MB por arquivo e foi(ram) ignorado(s).`);
     }
 
-    const validFiles = files.filter(f => f.size <= 15 * 1024 * 1024);
+    const validFiles = files.filter(f => f.size <= MAX_ATTACHMENT_BYTES);
     validFiles.forEach(file => {
       const reader = new FileReader();
       reader.onload = () => {
@@ -602,6 +625,7 @@ export default function AeronaveDetail({
     setCompUltimaRevisaoHoras(0);
     setCompUltimaRevisaoData(new Date().toISOString().split('T')[0]);
     setCompAttachments([]);
+    setCompError(null);
     setCompMarca('');
     setCompOficinaExecutante('');
     setCompCondicao('novo');
@@ -719,7 +743,7 @@ export default function AeronaveDetail({
     const invalidType = files.filter(
       (f) => f.type !== 'application/pdf' && !f.name.toLowerCase().endsWith('.pdf')
     );
-    const oversized = files.filter((f) => f.size > 15 * 1024 * 1024);
+    const oversized = files.filter((f) => f.size > MAX_ATTACHMENT_BYTES);
 
     if (invalidType.length > 0 || oversized.length > 0) {
       const msgs: string[] = [];
@@ -727,7 +751,7 @@ export default function AeronaveDetail({
         msgs.push(`Apenas arquivos PDF são aceitos (${invalidType.map((f) => f.name).join(', ')} ignorado).`);
       }
       if (oversized.length > 0) {
-        msgs.push(`Arquivo(s) acima de 15MB ignorado(s): ${oversized.map((f) => f.name).join(', ')}.`);
+        msgs.push(`Arquivo(s) acima de 50MB ignorado(s): ${oversized.map((f) => f.name).join(', ')}.`);
       }
       setCadError(msgs.join(' '));
     }
@@ -735,7 +759,7 @@ export default function AeronaveDetail({
     const validFiles = files.filter(
       (f) =>
         (f.type === 'application/pdf' || f.name.toLowerCase().endsWith('.pdf')) &&
-        f.size <= 15 * 1024 * 1024
+        f.size <= MAX_ATTACHMENT_BYTES
     );
 
     validFiles.forEach((file) => {
@@ -817,6 +841,7 @@ export default function AeronaveDetail({
     setRevHoras(aeronave.horasTotais);
     setRevHorasMotor(aeronave.horasMotor || 0);
     setRevHorasHelice(aeronave.horasHelice || 0);
+    setRevOficina('');
     setRevComponenteId('');
     setRevCvaCompIds([]);
     setRevCvaInspIds([]);
@@ -827,8 +852,8 @@ export default function AeronaveDetail({
         ? 'Renovação de CVA com cumprimento dos componentes e inspeções periódicas selecionados.'
         : ''
     );
-    setAttachmentName('');
-    setAttachmentData('');
+    setRevAttachments([]);
+    setRevError(null);
     setIsRevFormOpen(true);
   };
 
@@ -837,6 +862,7 @@ export default function AeronaveDetail({
     if (!revDescricao.trim()) return;
 
     setRevSaving(true);
+    setRevError(null);
     const isCva = revTipo === 'cva';
     const payload = {
       aeronaveId: aeronave.id,
@@ -847,10 +873,12 @@ export default function AeronaveDetail({
       horasNaRevisao: Number(revHoras || 0),
       horasMotorNaRevisao: isCva ? Number(revHorasMotor || 0) : undefined,
       horasHeliceNaRevisao: isCva ? Number(revHorasHelice || 0) : undefined,
+      oficinaExecutante: revOficina.trim() || undefined,
       tipo: revTipo,
       descricao: revDescricao.trim(),
-      nomeAnexo: attachmentName || undefined,
-      dadosAnexo: attachmentData || undefined
+      nomeAnexo: revAttachments[0]?.nome || undefined,
+      dadosAnexo: revAttachments[0]?.dados || undefined,
+      anexos: revAttachments
     };
 
     try {
@@ -862,18 +890,123 @@ export default function AeronaveDetail({
       if (response.ok) {
         setIsRevFormOpen(false);
         setRevDescricao('');
+        setRevOficina('');
         setRevComponenteId('');
         setRevCvaCompIds([]);
         setRevCvaInspIds([]);
-        setAttachmentName('');
-        setAttachmentData('');
+        setRevAttachments([]);
+        setRevError(null);
         await fetchData(); // Recarrega revisões, componentes e inspeções atualizados!
         onRefreshAeronave();
+      } else {
+        const errData = await response.json().catch(() => ({}));
+        setRevError(errData.error || 'Erro ao registrar revisão/CVA no servidor.');
       }
     } catch (e) {
       console.error(e);
+      setRevError('Falha de comunicação com o servidor ao salvar revisão/CVA.');
     } finally {
       setRevSaving(false);
+    }
+  };
+
+  const handleSaveRevisaoOficina = async (revisaoId: string) => {
+    const clean = editingOficinaValue.trim();
+    if (!clean) {
+      setRevListError('Informe o nome da oficina executante.');
+      return;
+    }
+
+    setSavingOficinaRevId(revisaoId);
+    setRevListError(null);
+    try {
+      const response = await fetch(`/api/revisoes/${revisaoId}/oficina`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ oficinaExecutante: clean }),
+      });
+      if (response.ok) {
+        setEditingOficinaRevId(null);
+        setEditingOficinaValue('');
+        await fetchData();
+      } else {
+        const errData = await response.json().catch(() => ({}));
+        setRevListError(errData.error || 'Erro ao atualizar oficina executante.');
+      }
+    } catch (err) {
+      console.error(err);
+      setRevListError('Falha de comunicação ao atualizar oficina executante.');
+    } finally {
+      setSavingOficinaRevId(null);
+    }
+  };
+
+  const handleAppendPdfToRevisao = async (
+    revisaoId: string,
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const files = Array.from(e.target.files || []) as File[];
+    e.target.value = '';
+    if (files.length === 0) return;
+
+    setRevListError(null);
+
+    const invalidType = files.filter(
+      (f) => f.type !== 'application/pdf' && !f.name.toLowerCase().endsWith('.pdf')
+    );
+    const oversized = files.filter((f) => f.size > MAX_ATTACHMENT_BYTES);
+
+    const warnings: string[] = [];
+    if (invalidType.length > 0) {
+      warnings.push(`Apenas arquivos PDF são aceitos (${invalidType.map((f) => f.name).join(', ')} ignorado).`);
+    }
+    if (oversized.length > 0) {
+      warnings.push(`Arquivo(s) acima de 50MB ignorado(s): ${oversized.map((f) => f.name).join(', ')}.`);
+    }
+
+    const validFiles = files.filter(
+      (f) =>
+        (f.type === 'application/pdf' || f.name.toLowerCase().endsWith('.pdf')) &&
+        f.size <= MAX_ATTACHMENT_BYTES
+    );
+
+    if (validFiles.length === 0) {
+      if (warnings.length > 0) setRevListError(warnings.join(' '));
+      return;
+    }
+
+    setAddingPdfRevId(revisaoId);
+    try {
+      const novosAnexos = await Promise.all(
+        validFiles.map(
+          (file) =>
+            new Promise<AnexoComponente>((resolve, reject) => {
+              const reader = new FileReader();
+              reader.onload = () => resolve({ nome: file.name, dados: reader.result as string });
+              reader.onerror = () => reject(new Error(`Falha ao ler o arquivo ${file.name}`));
+              reader.readAsDataURL(file);
+            })
+        )
+      );
+
+      const response = await fetch(`/api/revisoes/${revisaoId}/anexos`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ anexos: novosAnexos }),
+      });
+
+      if (response.ok) {
+        await fetchData();
+        if (warnings.length > 0) setRevListError(warnings.join(' '));
+      } else {
+        const errData = await response.json().catch(() => ({}));
+        setRevListError(errData.error || 'Erro ao adicionar PDF ao registro.');
+      }
+    } catch (err: any) {
+      console.error(err);
+      setRevListError(err?.message || 'Erro ao anexar PDF ao registro.');
+    } finally {
+      setAddingPdfRevId(null);
     }
   };
 
@@ -899,10 +1032,11 @@ export default function AeronaveDetail({
     setRevComponenteId(c.id);
     setRevCvaCompIds([]);
     setRevCvaInspIds([]);
+    setRevOficina('');
     setRevHoras(getAeronaveHoursForSistema(c.sistema || 'celula'));
     setRevDescricao(`Inspeção periódica realizada no componente ${c.nome}. PN: ${c.partNumber}, SN: ${c.serialNumber}.`);
-    setAttachmentName('');
-    setAttachmentData('');
+    setRevAttachments([]);
+    setRevError(null);
     setIsRevFormOpen(true);
     setActiveTab('laudos');
   };
@@ -1790,7 +1924,14 @@ export default function AeronaveDetail({
                 <div className="grid grid-cols-2 gap-5">
                   <div>
                     <label className="block text-xs font-semibold text-slate-400 mb-1.5">
-                      Data Última Revisão * {compCondicao === 'novo' && <span className="text-[10px] text-emerald-400 italic">(Igual à Instalação para Novo)</span>}
+                      Data Última Revisão *{' '}
+                      {compCondicao === 'novo' && (
+                        compUltimaRevisaoData && compDataInstalacao && compUltimaRevisaoData !== compDataInstalacao ? (
+                          <span className="text-[10px] text-sky-400 italic">(Atualizada por Revisão / CVA)</span>
+                        ) : (
+                          <span className="text-[10px] text-emerald-400 italic">(Igual à Instalação para Novo)</span>
+                        )
+                      )}
                     </label>
                     <input
                       type="date"
@@ -1847,31 +1988,48 @@ export default function AeronaveDetail({
                             ? `Clique ou arraste para adicionar mais arquivos (${compAttachments.length} ${compAttachments.length === 1 ? 'anexado' : 'anexados'})`
                             : 'Clique ou arraste um ou mais arquivos aqui para fazer o upload'}
                         </p>
-                        <p className="text-[10px] text-slate-500">Você pode selecionar vários arquivos. Tamanho máximo recomendado: 15MB por arquivo</p>
+                        <p className="text-[10px] text-slate-500">Você pode selecionar vários arquivos. Tamanho máximo recomendado: 50MB por arquivo</p>
                       </div>
                     </div>
                   )}
 
+                  {compError && (
+                    <div className="bg-red-950/50 border border-red-500/40 text-red-300 text-xs rounded-xl px-4 py-2.5 flex items-center justify-between gap-2">
+                      <span>{compError}</span>
+                      <button type="button" onClick={() => setCompError(null)} className="text-red-300 hover:text-white cursor-pointer">
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  )}
+
                   {(() => {
-                    const revAnexos = compEditing
-                      ? revisoes
-                          .filter(
-                            (r) =>
-                              (r.componenteId === compEditing.id ||
-                                (Array.isArray(r.componentesIds) && r.componentesIds.includes(compEditing.id))) &&
-                              r.nomeAnexo &&
-                              r.dadosAnexo &&
-                              !compAttachments.some(
-                                (a) => a.nome === r.nomeAnexo && a.dados === r.dadosAnexo
-                              )
-                          )
-                          .map((r) => ({
-                            id: r.id,
-                            data: r.data,
-                            nome: r.nomeAnexo as string,
-                            dados: r.dadosAnexo as string,
-                          }))
-                      : [];
+                    const revAnexos: Array<{ id: string; data: string; nome: string; dados: string }> = [];
+                    if (compEditing) {
+                      for (const r of revisoes) {
+                        const isLinked =
+                          r.componenteId === compEditing.id ||
+                          (Array.isArray(r.componentesIds) && r.componentesIds.includes(compEditing.id));
+                        if (!isLinked) continue;
+                        const rFiles: AnexoComponente[] =
+                          r.anexos && r.anexos.length > 0
+                            ? r.anexos
+                            : r.nomeAnexo && r.dadosAnexo
+                            ? [{ nome: r.nomeAnexo, dados: r.dadosAnexo }]
+                            : [];
+                        rFiles.forEach((rf, idx) => {
+                          const dupInComp = compAttachments.some((a) => a.nome === rf.nome && a.dados === rf.dados);
+                          const dupInRev = revAnexos.some((a) => a.nome === rf.nome && a.dados === rf.dados);
+                          if (!dupInComp && !dupInRev) {
+                            revAnexos.push({
+                              id: `${r.id}-${idx}`,
+                              data: r.data,
+                              nome: rf.nome,
+                              dados: rf.dados,
+                            });
+                          }
+                        });
+                      }
+                    }
 
                     if (compAttachments.length === 0 && revAnexos.length === 0) {
                       return isCompReadOnly ? (
@@ -1958,6 +2116,125 @@ export default function AeronaveDetail({
                   })()}
                 </div>
                 </fieldset>
+
+                {compEditing && (() => {
+                  const currentData = compEditing.ultimaRevisaoData || compEditing.dataInstalacao || '';
+                  const currentOficina = (compEditing.oficinaExecutante || '').trim();
+                  const histEntries: HistoricoCumprimento[] = [...(compEditing.historico || [])];
+
+                  for (const r of revisoes) {
+                    const isLinked =
+                      r.componenteId === compEditing.id ||
+                      (Array.isArray(r.componentesIds) && r.componentesIds.includes(compEditing.id));
+                    if (!isLinked) continue;
+                    const rOficina = (r.oficinaExecutante || '').trim();
+                    const matchesCurrent =
+                      r.data === currentData &&
+                      (!rOficina || rOficina.toLowerCase() === currentOficina.toLowerCase());
+                    const alreadyInHist = histEntries.some(
+                      (h) =>
+                        h.data === r.data &&
+                        (h.oficinaExecutante || '').trim().toLowerCase() === rOficina.toLowerCase()
+                    );
+                    if (!matchesCurrent && !alreadyInHist) {
+                      histEntries.push({
+                        id: r.id,
+                        data: r.data,
+                        horasCelula: r.horasNaRevisao,
+                        horasMotor: r.horasMotorNaRevisao,
+                        horasHelice: r.horasHeliceNaRevisao,
+                        oficinaExecutante: r.oficinaExecutante,
+                        origem: r.tipo === 'cva' ? 'cva' : 'revisao',
+                        revisaoId: r.id,
+                        descricao: r.tipo === 'cva' ? 'Renovação de CVA' : 'Revisão / Laudo',
+                      });
+                    }
+                  }
+
+                  histEntries.sort((a, b) => (b.data || '').localeCompare(a.data || ''));
+
+                  return (
+                    <div className="bg-slate-950/60 border border-slate-800 rounded-2xl p-4 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h4 className="text-xs font-bold uppercase tracking-wider text-sky-400 flex items-center gap-1.5">
+                          <History className="w-3.5 h-3.5" />
+                          Histórico de Cumprimentos & Revisões
+                        </h4>
+                        <span className="text-[10px] font-mono text-slate-400">
+                          {histEntries.length} {histEntries.length === 1 ? 'registro anterior' : 'registros anteriores'}
+                        </span>
+                      </div>
+
+                      <div className="bg-sky-500/10 border border-sky-500/25 rounded-xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <div className="space-y-0.5">
+                          <div className="flex items-center gap-2">
+                            <span className="text-[9px] font-extrabold uppercase px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 border border-sky-500/30">
+                              Cumprimento Atual
+                            </span>
+                            <span className="font-bold text-white">
+                              {currentData ? formatDataBR(currentData) : '-'}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-slate-300">
+                            Oficina: <strong className="text-white">{currentOficina || 'Não informada'}</strong>
+                          </p>
+                        </div>
+                        <span className="text-[11px] font-mono text-sky-300">
+                          {compEditing.sistema === 'motor'
+                            ? `Motor: ${(compEditing.horasInstalacaoMotor ?? compEditing.horasInstalacao ?? 0).toFixed(1)} hs`
+                            : compEditing.sistema === 'helice'
+                            ? `Hélice: ${(compEditing.horasInstalacaoHelice ?? compEditing.horasInstalacao ?? 0).toFixed(1)} hs`
+                            : `Célula: ${(compEditing.horasInstalacao ?? 0).toFixed(1)} hs`}
+                        </span>
+                      </div>
+
+                      {histEntries.length === 0 ? (
+                        <p className="text-[11px] text-slate-500 italic">
+                          Nenhum histórico anterior registrado antes do cumprimento atual.
+                        </p>
+                      ) : (
+                        <div className="space-y-2 max-h-48 overflow-y-auto pr-1">
+                          {histEntries.map((h, idx) => (
+                            <div
+                              key={h.id || `comp-hist-${idx}`}
+                              className="bg-slate-900/70 border border-slate-800/80 rounded-xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+                            >
+                              <div className="space-y-0.5">
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  <span className="font-bold text-slate-200">
+                                    {h.data ? formatDataBR(h.data) : 'Anterior ao CVA'}
+                                  </span>
+                                  <span className="text-[9px] font-bold uppercase px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700">
+                                    {h.origem === 'cva'
+                                      ? 'CVA'
+                                      : h.origem === 'revisao'
+                                      ? 'Revisão'
+                                      : h.descricao || 'Anterior'}
+                                  </span>
+                                </div>
+                                <p className="text-[11px] text-slate-400">
+                                  Oficina:{' '}
+                                  <strong className="text-slate-200">
+                                    {h.oficinaExecutante || 'Não informada'}
+                                  </strong>
+                                </p>
+                              </div>
+                              <div className="text-[10px] font-mono text-slate-400 text-right">
+                                {h.horasMotor !== undefined && h.horasMotor > 0
+                                  ? `Motor: ${h.horasMotor.toFixed(1)} hs`
+                                  : h.horasHelice !== undefined && h.horasHelice > 0
+                                  ? `Hélice: ${h.horasHelice.toFixed(1)} hs`
+                                  : h.horasCelula !== undefined && h.horasCelula > 0
+                                  ? `Célula: ${h.horasCelula.toFixed(1)} hs`
+                                  : ''}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 <div className="pt-5 border-t border-slate-800 flex justify-end gap-3">
                   <button
@@ -2145,17 +2422,28 @@ export default function AeronaveDetail({
                                               : c.nomeAnexo && c.dadosAnexo
                                               ? [{ nome: c.nomeAnexo, dados: c.dadosAnexo }]
                                               : [];
-                                          const extraRevCount = revisoes.filter(
-                                            (r) =>
-                                              (r.componenteId === c.id ||
-                                                (Array.isArray(r.componentesIds) && r.componentesIds.includes(c.id))) &&
-                                              r.nomeAnexo &&
-                                              r.dadosAnexo &&
-                                              !baseAnexos.some(
-                                                (a) => a.nome === r.nomeAnexo && a.dados === r.dadosAnexo
-                                              )
-                                          ).length;
-                                          const totalAnexos = baseAnexos.length + extraRevCount;
+                                          const extraRevFiles: AnexoComponente[] = [];
+                                          for (const r of revisoes) {
+                                            const isLinked =
+                                              r.componenteId === c.id ||
+                                              (Array.isArray(r.componentesIds) && r.componentesIds.includes(c.id));
+                                            if (!isLinked) continue;
+                                            const rFiles =
+                                              r.anexos && r.anexos.length > 0
+                                                ? r.anexos
+                                                : r.nomeAnexo && r.dadosAnexo
+                                                ? [{ nome: r.nomeAnexo, dados: r.dadosAnexo }]
+                                                : [];
+                                            for (const rf of rFiles) {
+                                              if (
+                                                !baseAnexos.some((a) => a.nome === rf.nome && a.dados === rf.dados) &&
+                                                !extraRevFiles.some((a) => a.nome === rf.nome && a.dados === rf.dados)
+                                              ) {
+                                                extraRevFiles.push(rf);
+                                              }
+                                            }
+                                          }
+                                          const totalAnexos = baseAnexos.length + extraRevFiles.length;
                                           if (totalAnexos === 0) return null;
                                           return (
                                             <button
@@ -2216,6 +2504,16 @@ export default function AeronaveDetail({
                                         <div className="text-slate-500 text-[10px] font-mono">
                                           Aos {c.sistema === 'motor' ? (c.horasInstalacaoMotor ?? c.horasInstalacao) : c.sistema === 'helice' ? (c.horasInstalacaoHelice ?? c.horasInstalacao) : c.horasInstalacao} hs voo
                                         </div>
+                                        {c.historico && c.historico.length > 0 && (
+                                          <button
+                                            type="button"
+                                            onClick={() => handleEditComponente(c)}
+                                            className="mt-1 inline-flex items-center gap-1 text-[10px] font-semibold text-sky-400 hover:text-sky-300 cursor-pointer"
+                                          >
+                                            <History className="w-3 h-3" />
+                                            Ver histórico ({c.historico.length})
+                                          </button>
+                                        )}
                                       </div>
                                     </td>
                                     <td className="p-4 text-right">
@@ -2463,6 +2761,131 @@ export default function AeronaveDetail({
                     </div>
                   </fieldset>
 
+                  {inspEditing && (() => {
+                    const currentInspData = inspEditing.dataRealizacao || '';
+                    const currentInspOficina = (inspEditing.oficinaExecutante || '').trim();
+                    const inspHistEntries: HistoricoCumprimento[] = [...(inspEditing.historico || [])];
+
+                    for (const r of revisoes) {
+                      const isLinked =
+                        Array.isArray(r.inspecoesIds) && r.inspecoesIds.includes(inspEditing.id);
+                      if (!isLinked) continue;
+                      const rOficina = (r.oficinaExecutante || '').trim();
+                      const matchesCurrent =
+                        r.data === currentInspData &&
+                        (!rOficina || rOficina.toLowerCase() === currentInspOficina.toLowerCase());
+                      const alreadyInHist = inspHistEntries.some(
+                        (h) =>
+                          h.data === r.data &&
+                          (h.oficinaExecutante || '').trim().toLowerCase() === rOficina.toLowerCase()
+                      );
+                      if (!matchesCurrent && !alreadyInHist) {
+                        inspHistEntries.push({
+                          id: r.id,
+                          data: r.data,
+                          horasCelula: r.horasNaRevisao,
+                          horasMotor: r.horasMotorNaRevisao,
+                          oficinaExecutante: r.oficinaExecutante,
+                          origem: r.tipo === 'cva' ? 'cva' : 'revisao',
+                          revisaoId: r.id,
+                          descricao: r.tipo === 'cva' ? 'Renovação de CVA' : 'Revisão / Laudo',
+                        });
+                      }
+                    }
+
+                    inspHistEntries.sort((a, b) => (b.data || '').localeCompare(a.data || ''));
+
+                    return (
+                      <div className="bg-slate-950/60 border border-slate-800 rounded-2xl p-4 space-y-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <h4 className="text-xs font-bold uppercase tracking-wider text-sky-400 flex items-center gap-1.5">
+                            <History className="w-3.5 h-3.5" />
+                            Histórico de Cumprimentos
+                          </h4>
+                          <span className="text-[10px] font-mono text-slate-400">
+                            {inspHistEntries.length}{' '}
+                            {inspHistEntries.length === 1 ? 'registro anterior' : 'registros anteriores'}
+                          </span>
+                        </div>
+
+                        <div className="bg-sky-500/10 border border-sky-500/25 rounded-xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <div className="space-y-0.5">
+                            <div className="flex items-center gap-2">
+                              <span className="text-[9px] font-extrabold uppercase px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 border border-sky-500/30">
+                                Cumprimento Atual
+                              </span>
+                              <span className="font-bold text-white">
+                                {currentInspData ? formatDataBR(currentInspData) : '-'}
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-slate-300">
+                              Oficina:{' '}
+                              <strong className="text-white">
+                                {currentInspOficina || 'Não informada'}
+                              </strong>
+                            </p>
+                          </div>
+                          <div className="text-[11px] font-mono text-sky-300 text-right">
+                            <div>Célula: {(inspEditing.horasCelulaNaInspecao || 0).toFixed(1)} hs</div>
+                            {inspEditing.sistema === 'motor' && (
+                              <div className="text-emerald-300">
+                                Motor: {(inspEditing.horasMotorNaInspecao || 0).toFixed(1)} hs
+                              </div>
+                            )}
+                          </div>
+                        </div>
+
+                        {inspHistEntries.length === 0 ? (
+                          <p className="text-[11px] text-slate-500 italic">
+                            Nenhum cumprimento anterior registrado antes da realização atual.
+                          </p>
+                        ) : (
+                          <div className="space-y-2 max-h-48 overflow-y-auto pr-1">
+                            {inspHistEntries.map((h, idx) => (
+                              <div
+                                key={h.id || `insp-hist-${idx}`}
+                                className="bg-slate-900/70 border border-slate-800/80 rounded-xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+                              >
+                                <div className="space-y-0.5">
+                                  <div className="flex items-center gap-2 flex-wrap">
+                                    <span className="font-bold text-slate-200">
+                                      {h.data ? formatDataBR(h.data) : 'Anterior ao CVA'}
+                                    </span>
+                                    <span className="text-[9px] font-bold uppercase px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700">
+                                      {h.origem === 'cva'
+                                        ? 'CVA'
+                                        : h.origem === 'revisao'
+                                        ? 'Revisão'
+                                        : h.descricao || 'Anterior'}
+                                    </span>
+                                  </div>
+                                  <p className="text-[11px] text-slate-400">
+                                    Oficina:{' '}
+                                    <strong className="text-slate-200">
+                                      {h.oficinaExecutante || 'Não informada'}
+                                    </strong>
+                                  </p>
+                                </div>
+                                <div className="text-[10px] font-mono text-slate-400 text-right">
+                                  {h.horasCelula !== undefined && h.horasCelula > 0 && (
+                                    <div>Célula: {h.horasCelula.toFixed(1)} hs</div>
+                                  )}
+                                  {inspEditing.sistema === 'motor' &&
+                                    h.horasMotor !== undefined &&
+                                    h.horasMotor > 0 && (
+                                      <div className="text-emerald-400">
+                                        Motor: {h.horasMotor.toFixed(1)} hs
+                                      </div>
+                                    )}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
+
                   <div className="pt-5 border-t border-slate-800 flex justify-end gap-3">
                     <button
                       type="button"
@@ -2651,6 +3074,16 @@ export default function AeronaveDetail({
                                             <div>Motor: <strong className="text-emerald-400">{insp.horasMotorNaInspecao || 0} hs</strong></div>
                                           )}
                                         </div>
+                                        {insp.historico && insp.historico.length > 0 && (
+                                          <button
+                                            type="button"
+                                            onClick={() => handleEditInspecao(insp)}
+                                            className="mt-1 inline-flex items-center gap-1 text-[10px] font-semibold text-sky-400 hover:text-sky-300 cursor-pointer"
+                                          >
+                                            <History className="w-3 h-3" />
+                                            Ver histórico ({insp.historico.length})
+                                          </button>
+                                        )}
                                       </div>
                                     </td>
                                     <td className="p-4 text-right">
@@ -3203,7 +3636,7 @@ export default function AeronaveDetail({
                             Clique ou arraste um ou mais PDFs aqui
                           </p>
                           <p className="text-[10px] text-slate-500">
-                            Formato exclusivo PDF • Máximo recomendado: 15MB por arquivo
+                            Formato exclusivo PDF • Máximo recomendado: 50MB por arquivo
                           </p>
                         </div>
                       </div>
@@ -3598,6 +4031,19 @@ export default function AeronaveDetail({
                 </button>
               </div>
 
+              {revError && (
+                <div className="bg-red-950/50 border border-red-500/40 text-red-300 text-xs rounded-xl px-4 py-3 flex items-center justify-between gap-2">
+                  <span>{revError}</span>
+                  <button
+                    type="button"
+                    onClick={() => setRevError(null)}
+                    className="text-red-300 hover:text-white cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              )}
+
               <form onSubmit={handleAddRevisao} className="space-y-6">
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-5">
                   <div>
@@ -3659,38 +4105,62 @@ export default function AeronaveDetail({
                   )}
                 </div>
 
-                {revTipo !== 'cva' ? (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-5">
-                    <div>
-                      <label className="block text-xs font-semibold text-slate-400 mb-1.5">Data da Execução *</label>
-                      <input
-                        type="date"
-                        required
-                        value={revData}
-                        onChange={(e) => setRevData(e.target.value)}
-                        className="w-full bg-slate-1000 border border-slate-700 rounded-xl px-4 py-3 text-sm focus:outline-none focus:border-sky-500 text-slate-100 transition-colors"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-xs font-semibold text-slate-400 mb-1.5">
-                        {(() => {
-                          const sel = componentes.find(c => c.id === revComponenteId);
-                          if (sel?.sistema === 'motor') return 'H.V. do Motor na Revisão *';
-                          if (sel?.sistema === 'helice') return 'H.V. da Hélice na Revisão *';
-                          return 'H.V. da Aeronave (Célula) na Revisão *';
-                        })()}
-                      </label>
-                      <input
-                        type="number"
-                        step="0.1"
-                        required
-                        value={revHoras}
-                        onChange={(e) => setRevHoras(Number(e.target.value))}
-                        className="w-full bg-slate-1000 border border-slate-700 rounded-xl px-4 py-3 text-sm focus:outline-none focus:border-sky-500 text-slate-100 font-bold font-mono transition-colors"
-                      />
-                    </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-5">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-400 mb-1.5">Oficina Executante</label>
+                    <input
+                      type="text"
+                      value={revOficina}
+                      onChange={(e) => setRevOficina(e.target.value)}
+                      placeholder="Ex: Master - COM 200708-42/ANAC"
+                      className="w-full bg-slate-1000 border border-slate-700 rounded-xl px-4 py-3 text-sm focus:outline-none focus:border-sky-500 text-slate-100 placeholder-slate-600 transition-colors"
+                    />
+                    <span className="text-[10px] text-slate-500 mt-1 block">
+                      {revTipo === 'cva'
+                        ? 'Será aplicada também aos componentes e inspeções marcados como cumpridos neste CVA.'
+                        : 'Caso selecione um componente, sua oficina executante também será atualizada.'}
+                    </span>
                   </div>
-                ) : (
+
+                  {revTipo !== 'cva' ? (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-400 mb-1.5">Data da Execução *</label>
+                        <input
+                          type="date"
+                          required
+                          value={revData}
+                          onChange={(e) => setRevData(e.target.value)}
+                          className="w-full bg-slate-1000 border border-slate-700 rounded-xl px-4 py-3 text-sm focus:outline-none focus:border-sky-500 text-slate-100 transition-colors"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-400 mb-1.5">
+                          {(() => {
+                            const sel = componentes.find(c => c.id === revComponenteId);
+                            if (sel?.sistema === 'motor') return 'H.V. do Motor na Revisão *';
+                            if (sel?.sistema === 'helice') return 'H.V. da Hélice na Revisão *';
+                            return 'H.V. Célula na Revisão *';
+                          })()}
+                        </label>
+                        <input
+                          type="number"
+                          step="0.1"
+                          required
+                          value={revHoras}
+                          onChange={(e) => setRevHoras(Number(e.target.value))}
+                          className="w-full bg-slate-1000 border border-slate-700 rounded-xl px-4 py-3 text-sm focus:outline-none focus:border-sky-500 text-slate-100 font-bold font-mono transition-colors"
+                        />
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="flex items-center bg-slate-950/50 border border-slate-800/80 rounded-xl px-4 py-3 text-[11px] text-slate-400">
+                      As datas e oficinas anteriores de cada componente e inspeção serão preservadas no histórico de cumprimentos.
+                    </div>
+                  )}
+                </div>
+
+                {revTipo === 'cva' && (
                   <div className="space-y-5">
                     {/* Horímetros no momento do CVA */}
                     <div className="bg-slate-950/60 border border-slate-800 rounded-2xl p-4 space-y-3">
@@ -4018,34 +4488,64 @@ export default function AeronaveDetail({
                   ></textarea>
                 </div>
 
-                <div className="space-y-1">
-                  <label className="block text-xs font-semibold text-slate-400 mb-1.5">
+                <div className="space-y-2.5">
+                  <label className="block text-xs font-semibold text-slate-400">
                     {revTipo === 'cva'
-                      ? 'Anexar CVA / Ficha / Relatório de Cumprimento (PDF ou Imagem)'
-                      : 'Anexar Laudo Técnico ou Recibo de Peça (PDF ou Imagem)'}
+                      ? 'Anexar CVA / Ficha / Relatório de Cumprimento (Múltiplos PDFs ou Imagens)'
+                      : 'Anexar Laudo Técnico ou Recibo de Peça (Múltiplos PDFs ou Imagens)'}
                   </label>
                   <div className="border border-dashed border-slate-700 rounded-xl p-5 bg-slate-950/20 text-center relative hover:bg-slate-950/40 transition-colors">
                     <input
                       type="file"
+                      multiple
                       accept=".pdf,image/*"
-                      onChange={handleFileChange}
+                      onChange={handleRevFilesChange}
                       className="absolute inset-0 opacity-0 cursor-pointer w-full h-full"
                     />
                     <div className="space-y-1">
                       <Upload className="w-6 h-6 text-slate-500 mx-auto" />
                       <p className="text-xs text-slate-300">
-                        {attachmentName ? (
-                          <strong className="text-slate-100 flex items-center justify-center gap-1">
-                            <Paperclip className="w-3.5 h-3.5 text-sky-400" />
-                            {attachmentName} (Alterar)
-                          </strong>
-                        ) : (
-                          'Clique ou arraste o arquivo aqui para fazer o upload'
-                        )}
+                        {revAttachments.length > 0
+                          ? `Clique ou arraste para adicionar mais arquivos (${revAttachments.length} ${revAttachments.length === 1 ? 'anexado' : 'anexados'})`
+                          : 'Clique ou arraste um ou mais arquivos aqui para fazer o upload'}
                       </p>
-                      <p className="text-[10px] text-slate-500">Tamanho máximo recomendado: 15MB</p>
+                      <p className="text-[10px] text-slate-500">Você pode selecionar vários arquivos. Tamanho máximo recomendado: 50MB por arquivo</p>
                     </div>
                   </div>
+
+                  {revAttachments.length > 0 && (
+                    <div className="space-y-1.5 pt-1 max-h-48 overflow-y-auto pr-1">
+                      {revAttachments.map((anexo, idx) => (
+                        <div
+                          key={`${anexo.nome}-${idx}`}
+                          className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-slate-950/60 border border-slate-800 text-xs"
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <Paperclip className="w-3.5 h-3.5 text-sky-400 flex-shrink-0" />
+                            <span className="text-slate-200 truncate">{anexo.nome}</span>
+                          </div>
+                          <div className="flex items-center gap-1 flex-shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => setPdfPreview(anexo)}
+                              className="p-1 text-slate-400 hover:text-sky-400 rounded-md hover:bg-slate-800 transition-colors cursor-pointer"
+                              title="Visualizar arquivo"
+                            >
+                              <Eye className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveRevAttachment(idx)}
+                              className="p-1 text-slate-400 hover:text-red-400 rounded-md hover:bg-slate-800 transition-colors cursor-pointer"
+                              title="Remover anexo"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
 
                 <div className="pt-5 border-t border-slate-800 flex justify-end gap-3">
@@ -4099,6 +4599,19 @@ export default function AeronaveDetail({
                 )}
               </div>
 
+              {revListError && (
+                <div className="bg-red-950/50 border border-red-500/40 text-red-300 text-xs rounded-xl px-4 py-3 flex items-center justify-between gap-2">
+                  <span>{revListError}</span>
+                  <button
+                    type="button"
+                    onClick={() => setRevListError(null)}
+                    className="text-red-300 hover:text-white cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              )}
+
               {revisoes.length === 0 ? (
                 <div className="text-center py-16 border border-dashed border-slate-700/60 bg-slate-900/10 rounded-2xl p-8 text-slate-400 text-xs font-mono">
                   Nenhum registro encontrado. Clique em "Lançar Renovação de CVA" ou "Registrar Revisão ou Laudo" acima.
@@ -4113,6 +4626,12 @@ export default function AeronaveDetail({
                     const cvaInsps = (r.inspecoesIds || [])
                       .map((id) => inspecoes.find((i) => i.id === id))
                       .filter(Boolean) as InspecaoPeriodica[];
+                    const revFiles: AnexoComponente[] =
+                      r.anexos && r.anexos.length > 0
+                        ? r.anexos
+                        : r.nomeAnexo && r.dadosAnexo
+                        ? [{ nome: r.nomeAnexo, dados: r.dadosAnexo }]
+                        : [];
                     return (
                       <div
                         key={r.id}
@@ -4167,6 +4686,70 @@ export default function AeronaveDetail({
                             )}
                           </div>
 
+                          {/* Oficina Executante no card salvo (com opção de inserir/editar posteriormente) */}
+                          <div className="bg-slate-950/60 border border-slate-800/80 rounded-xl px-3 py-2 text-[11px]">
+                            {editingOficinaRevId === r.id ? (
+                              <div className="space-y-2">
+                                <label className="block text-[10px] font-bold uppercase tracking-wider text-sky-400">
+                                  Oficina Executante
+                                </label>
+                                <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                                  <input
+                                    type="text"
+                                    value={editingOficinaValue}
+                                    onChange={(e) => setEditingOficinaValue(e.target.value)}
+                                    placeholder="Ex: Master - COM 200708-42/ANAC"
+                                    className="flex-1 bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-500"
+                                  />
+                                  <div className="flex items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      disabled={savingOficinaRevId === r.id}
+                                      onClick={() => void handleSaveRevisaoOficina(r.id)}
+                                      className="px-3 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-600 disabled:opacity-50 text-white text-[11px] font-bold cursor-pointer"
+                                    >
+                                      {savingOficinaRevId === r.id ? 'Salvando...' : 'Salvar'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={savingOficinaRevId === r.id}
+                                      onClick={() => {
+                                        setEditingOficinaRevId(null);
+                                        setEditingOficinaValue('');
+                                      }}
+                                      className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-semibold cursor-pointer"
+                                    >
+                                      Cancelar
+                                    </button>
+                                  </div>
+                                </div>
+                              </div>
+                            ) : (
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="min-w-0">
+                                  <span className="text-slate-400">Oficina Executante: </span>
+                                  {r.oficinaExecutante ? (
+                                    <strong className="text-emerald-300">{r.oficinaExecutante}</strong>
+                                  ) : (
+                                    <span className="text-amber-300/90 italic">Não informada</span>
+                                  )}
+                                </div>
+                                {userRole !== 'oficina' && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEditingOficinaRevId(r.id);
+                                      setEditingOficinaValue(r.oficinaExecutante || '');
+                                    }}
+                                    className="px-2.5 py-1 rounded-lg bg-sky-500/10 hover:bg-sky-500/20 text-sky-300 border border-sky-500/25 text-[10px] font-bold flex-shrink-0 cursor-pointer transition-colors"
+                                  >
+                                    {r.oficinaExecutante ? 'Editar Oficina' : 'Informar Oficina'}
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </div>
+
                           {r.tipo === 'cva' && (cvaComps.length > 0 || cvaInsps.length > 0) && (
                             <div className="bg-slate-950/60 border border-slate-800/80 rounded-xl p-3 space-y-2 text-[11px]">
                               {cvaComps.length > 0 && (
@@ -4211,39 +4794,83 @@ export default function AeronaveDetail({
                           </p>
                         </div>
 
-                        <div className="border-t border-slate-800/60 mt-4 pt-3 flex items-center justify-between gap-2">
-                          {r.nomeAnexo && r.dadosAnexo ? (
-                            <div className="flex items-center gap-2 min-w-0">
-                              <button
-                                type="button"
-                                onClick={() => setPdfPreview({ nome: r.nomeAnexo!, dados: r.dadosAnexo! })}
-                                className="inline-flex items-center gap-1.5 text-xs text-sky-400 font-bold hover:text-sky-300 transition-colors cursor-pointer min-w-0"
-                                title="Visualizar Anexo"
-                              >
-                                <Eye className="w-3.5 h-3.5 flex-shrink-0" />
-                                <span className="truncate max-w-[160px]">{r.nomeAnexo}</span>
-                              </button>
-                              <a
-                                href={r.dadosAnexo}
-                                download={r.nomeAnexo}
-                                className="p-1 text-slate-400 hover:text-sky-400 hover:bg-slate-800 rounded transition-colors flex-shrink-0"
-                                title="Baixar Anexo"
-                              >
-                                <Download className="w-3.5 h-3.5" />
-                              </a>
+                        <div className="border-t border-slate-800/60 mt-4 pt-3 space-y-2.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[11px] font-semibold text-slate-400 flex items-center gap-1.5">
+                              <Paperclip className="w-3.5 h-3.5 text-sky-400" />
+                              Documentos ({revFiles.length})
+                            </span>
+                            <div className="flex items-center gap-1.5">
+                              {userRole !== 'oficina' && (
+                                <label
+                                  className={`inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded-lg border transition-colors ${
+                                    addingPdfRevId === r.id
+                                      ? 'bg-slate-800 text-slate-400 border-slate-700 cursor-wait'
+                                      : 'bg-sky-500/10 hover:bg-sky-500/20 text-sky-300 border-sky-500/25 cursor-pointer'
+                                  }`}
+                                  title="Adicionar mais arquivos PDF (máx. 50MB cada)"
+                                >
+                                  <Plus className="w-3 h-3" />
+                                  {addingPdfRevId === r.id ? 'Anexando...' : 'Adicionar PDF'}
+                                  <input
+                                    type="file"
+                                    multiple
+                                    accept=".pdf,application/pdf"
+                                    disabled={addingPdfRevId === r.id}
+                                    onChange={(e) => void handleAppendPdfToRevisao(r.id, e)}
+                                    className="hidden"
+                                  />
+                                </label>
+                              )}
+                              {userRole !== 'oficina' && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteRevisao(r.id)}
+                                  className="p-1.5 text-slate-400 hover:text-red-400 hover:bg-slate-800 rounded-lg transition-colors border-0 cursor-pointer"
+                                  title="Excluir Registro"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              )}
                             </div>
-                          ) : (
-                            <span className="text-[10px] text-slate-500 italic">Nenhum documento digital anexado</span>
-                          )}
+                          </div>
 
-                          {userRole !== 'oficina' && (
-                            <button
-                              onClick={() => handleDeleteRevisao(r.id)}
-                              className="p-1.5 text-slate-400 hover:text-red-400 hover:bg-slate-800 rounded-lg transition-colors border-0 cursor-pointer"
-                              title="Excluir Registro"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
+                          {revFiles.length === 0 ? (
+                            <p className="text-[10px] text-slate-500 italic">Nenhum documento digital anexado</p>
+                          ) : (
+                            <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1">
+                              {revFiles.map((anexo, idx) => (
+                                <div
+                                  key={`${r.id}-anexo-${idx}`}
+                                  className="flex items-center justify-between gap-2 bg-slate-950/60 border border-slate-800/70 rounded-lg px-2.5 py-1.5 text-xs"
+                                >
+                                  <div className="flex items-center gap-2 min-w-0">
+                                    <span className="text-[8px] font-extrabold uppercase px-1.5 py-0.5 rounded bg-red-500/15 text-red-300 border border-red-500/25 flex-shrink-0">
+                                      {anexo.dados.startsWith('data:image/') ? 'IMG' : 'PDF'}
+                                    </span>
+                                    <span className="text-[11px] text-slate-200 truncate">{anexo.nome}</span>
+                                  </div>
+                                  <div className="flex items-center gap-1 flex-shrink-0">
+                                    <button
+                                      type="button"
+                                      onClick={() => setPdfPreview(anexo)}
+                                      className="p-1 text-sky-400 hover:text-sky-300 hover:bg-slate-800 rounded transition-colors cursor-pointer"
+                                      title="Visualizar Anexo"
+                                    >
+                                      <Eye className="w-3.5 h-3.5" />
+                                    </button>
+                                    <a
+                                      href={anexo.dados}
+                                      download={anexo.nome}
+                                      className="p-1 text-slate-400 hover:text-sky-400 hover:bg-slate-800 rounded transition-colors flex-shrink-0"
+                                      title="Baixar Anexo"
+                                    >
+                                      <Download className="w-3.5 h-3.5" />
+                                    </a>
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
                           )}
                         </div>
                       </div>

@@ -91,11 +91,11 @@ export default defineConfig(() => {
               handler: 'NetworkOnly',
             },
             {
-              urlPattern: /\/api\/(clientes|aeronaves|componentes|inspecoes-periodicas|historico|revisoes).*/i,
+              urlPattern: /\/api\/(clientes|aeronaves|componentes|inspecoes-periodicas|historico|revisoes|cadernetas).*/i,
               handler: 'NetworkFirst',
               options: {
                 cacheName: 'api-data-cache',
-                networkTimeoutSeconds: 4,
+                networkTimeoutSeconds: 25,
                 expiration: {
                   maxEntries: 100,
                   maxAgeSeconds: 60 * 60 * 24 * 30,

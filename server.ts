@@ -21,6 +21,8 @@ import {
   deleteComponente,
   getRevisoes,
   addRevisao,
+  updateRevisaoOficina,
+  appendAnexosRevisao,
   deleteRevisao,
   getDbConnectionStatus,
   reconfigureAndInitDb,
@@ -49,9 +51,9 @@ async function startServer() {
   const app = express();
   const PORT = 3000;
 
-  // Habilitar JSON de alta capacidade para suportar múltiplos anexos em Base64
-  app.use(express.json({ limit: '100mb' }));
-  app.use(express.urlencoded({ limit: '100mb', extended: true }));
+  // Habilitar JSON de alta capacidade para suportar múltiplos anexos de até 50MB em Base64
+  app.use(express.json({ limit: '250mb' }));
+  app.use(express.urlencoded({ limit: '250mb', extended: true }));
 
   // Inicializar Banco de dados
   await initDb();
@@ -576,10 +578,38 @@ async function startServer() {
       }
       rev.componentesIds = Array.isArray(rev.componentesIds) ? rev.componentesIds : [];
       rev.inspecoesIds = Array.isArray(rev.inspecoesIds) ? rev.inspecoesIds : [];
+      rev.oficinaExecutante = rev.oficinaExecutante ? String(rev.oficinaExecutante).trim() : undefined;
+      rev.anexos = Array.isArray(rev.anexos) ? rev.anexos : [];
       const created = await addRevisao(rev);
       res.status(201).json(created);
     } catch (error: any) {
       res.status(500).json({ error: error.message });
+    }
+  });
+
+  app.put('/api/revisoes/:id/oficina', async (req, res) => {
+    try {
+      const oficinaExecutante = req.body?.oficinaExecutante ? String(req.body.oficinaExecutante).trim() : '';
+      if (!oficinaExecutante) {
+        return res.status(400).json({ error: 'Informe o nome da oficina executante.' });
+      }
+      const updated = await updateRevisaoOficina(req.params.id, oficinaExecutante);
+      res.json(updated);
+    } catch (error: any) {
+      res.status(500).json({ error: error.message || 'Erro ao atualizar oficina executante.' });
+    }
+  });
+
+  app.post('/api/revisoes/:id/anexos', async (req, res) => {
+    try {
+      const novos = Array.isArray(req.body?.anexos) ? req.body.anexos : [];
+      if (novos.length === 0) {
+        return res.status(400).json({ error: 'Selecione ao menos um arquivo PDF para anexar.' });
+      }
+      const updated = await appendAnexosRevisao(req.params.id, novos);
+      res.json(updated);
+    } catch (error: any) {
+      res.status(500).json({ error: error.message || 'Erro ao anexar PDF.' });
     }
   });
 
@@ -653,6 +683,11 @@ async function startServer() {
     }
   });
 
+  // Catch-all JSON 404 for unknown /api routes so SPA middleware never serves HTML for API requests
+  app.use('/api', (req, res) => {
+    res.status(404).json({ error: `Rota de API não encontrada: ${req.method} ${req.originalUrl}` });
+  });
+
   // --- VITE MIDDLEWARE SETUP ---
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
@@ -666,10 +701,15 @@ async function startServer() {
                 enforce: 'post',
                 transform(code, id) {
                   if (id.includes('vite/dist/client/client.mjs')) {
-                    return code.replace(
-                      'transport.connect(createHMRHandler(handleMessage));',
-                      '/* HMR disabled via DISABLE_HMR */'
-                    );
+                    return code
+                      .replace(
+                        'transport.connect(createHMRHandler(handleMessage));',
+                        '/* HMR disabled via DISABLE_HMR */'
+                      )
+                      .replace(
+                        'throw new Error("send was called before connect");',
+                        'return;'
+                      );
                   }
                 },
               },

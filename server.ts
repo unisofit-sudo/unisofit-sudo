@@ -475,6 +475,9 @@ async function startServer() {
       comp.horasInstalacaoHelice = comp.horasInstalacaoHelice !== undefined ? Number(comp.horasInstalacaoHelice || 0) : undefined;
       comp.ultimaRevisaoHoras = Number(comp.ultimaRevisaoHoras || 0);
       comp.porteObrigatorio = Boolean(comp.porteObrigatorio);
+      comp.porteObrigatorioAnexos = Array.isArray(comp.porteObrigatorioAnexos)
+        ? Array.from(new Set(comp.porteObrigatorioAnexos.map((x: any) => String(x || '').trim()).filter(Boolean)))
+        : null;
       const created = await addComponente(comp);
       res.status(201).json(created);
     } catch (error: any) {
@@ -492,6 +495,9 @@ async function startServer() {
       comp.horasInstalacaoHelice = comp.horasInstalacaoHelice !== undefined ? Number(comp.horasInstalacaoHelice || 0) : undefined;
       comp.ultimaRevisaoHoras = Number(comp.ultimaRevisaoHoras || 0);
       comp.porteObrigatorio = Boolean(comp.porteObrigatorio);
+      comp.porteObrigatorioAnexos = Array.isArray(comp.porteObrigatorioAnexos)
+        ? Array.from(new Set(comp.porteObrigatorioAnexos.map((x: any) => String(x || '').trim()).filter(Boolean)))
+        : null;
       const updated = await updateComponente(comp);
       res.json(updated);
     } catch (error: any) {
@@ -528,6 +534,9 @@ async function startServer() {
       insp.horasCelulaNaInspecao = Number(insp.horasCelulaNaInspecao || 0);
       insp.horasMotorNaInspecao = insp.sistema === 'motor' ? Number(insp.horasMotorNaInspecao || 0) : 0;
       insp.porteObrigatorio = Boolean(insp.porteObrigatorio);
+      insp.porteObrigatorioAnexos = Array.isArray(insp.porteObrigatorioAnexos)
+        ? Array.from(new Set(insp.porteObrigatorioAnexos.map((x: any) => String(x || '').trim()).filter(Boolean)))
+        : null;
       const created = await addInspecaoPeriodica(insp);
       res.status(201).json(created);
     } catch (error: any) {
@@ -543,6 +552,9 @@ async function startServer() {
       insp.horasCelulaNaInspecao = Number(insp.horasCelulaNaInspecao || 0);
       insp.horasMotorNaInspecao = insp.sistema === 'motor' ? Number(insp.horasMotorNaInspecao || 0) : 0;
       insp.porteObrigatorio = Boolean(insp.porteObrigatorio);
+      insp.porteObrigatorioAnexos = Array.isArray(insp.porteObrigatorioAnexos)
+        ? Array.from(new Set(insp.porteObrigatorioAnexos.map((x: any) => String(x || '').trim()).filter(Boolean)))
+        : null;
       const updated = await updateInspecaoPeriodica(insp);
       res.json(updated);
     } catch (error: any) {

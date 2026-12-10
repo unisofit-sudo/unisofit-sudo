@@ -125,6 +125,7 @@ export interface ComponenteControlado {
   sistema?: 'celula' | 'motor' | 'helice'; // Associação com Célula, Motor ou Hélice
   historico?: HistoricoCumprimento[]; // Histórico de revisões / cumprimentos anteriores
   porteObrigatorio?: boolean; // Indica se o componente/documento é de porte obrigatório a bordo
+  porteObrigatorioAnexos?: string[] | null; // Chaves dos anexos selecionados para exibição no porte obrigatório
 
   created_at?: string;
 }
@@ -163,6 +164,7 @@ export interface InspecaoPeriodica {
   oficinaExecutante?: string;
   historico?: HistoricoCumprimento[]; // Histórico de cumprimentos anteriores
   porteObrigatorio?: boolean; // Indica se a inspeção/documento é de porte obrigatório a bordo
+  porteObrigatorioAnexos?: string[] | null; // Chaves dos anexos selecionados para exibição no porte obrigatório
   created_at?: string;
 }
 

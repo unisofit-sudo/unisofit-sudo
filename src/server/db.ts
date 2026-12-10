@@ -356,6 +356,7 @@ export async function initDb() {
         ALTER TABLE componentes ADD COLUMN IF NOT EXISTS horas_instalacao_helice DOUBLE PRECISION DEFAULT 0;
         ALTER TABLE componentes ADD COLUMN IF NOT EXISTS historico TEXT;
         ALTER TABLE componentes ADD COLUMN IF NOT EXISTS porte_obrigatorio BOOLEAN DEFAULT FALSE;
+        ALTER TABLE componentes ADD COLUMN IF NOT EXISTS porte_obrigatorio_anexos TEXT;
         
         -- Inicializa dados de migração para novos campos
         UPDATE componentes SET horas_instalacao_motor = horas_instalacao WHERE sistema = 'motor' AND (horas_instalacao_motor IS NULL OR horas_instalacao_motor = 0);
@@ -438,6 +439,7 @@ export async function initDb() {
 
         ALTER TABLE inspecoes_periodicas ADD COLUMN IF NOT EXISTS historico TEXT;
         ALTER TABLE inspecoes_periodicas ADD COLUMN IF NOT EXISTS porte_obrigatorio BOOLEAN DEFAULT FALSE;
+        ALTER TABLE inspecoes_periodicas ADD COLUMN IF NOT EXISTS porte_obrigatorio_anexos TEXT;
 
         CREATE TABLE IF NOT EXISTS cadernetas (
           id VARCHAR(100) PRIMARY KEY,
@@ -994,7 +996,7 @@ export async function getComponentes(aeronaveId?: string): Promise<ComponenteCon
     let query = `SELECT id, aeronave_id, nome, part_number, serial_number, limite_horas, limite_dias,
       horas_instalacao, horas_instalacao_motor, horas_instalacao_helice, data_instalacao,
       ultima_revisao_horas, ultima_revisao_data, nome_anexo,
-      anexos_meta, marca, condicao, oficina_executante, sistema, historico, porte_obrigatorio, created_at
+      anexos_meta, marca, condicao, oficina_executante, sistema, historico, porte_obrigatorio, porte_obrigatorio_anexos, created_at
       FROM componentes`;
     const params: any[] = [];
     if (aeronaveId) {
@@ -1035,6 +1037,7 @@ export async function getComponentes(aeronaveId?: string): Promise<ComponenteCon
         sistema: (row.sistema as 'celula' | 'motor' | 'helice') || 'celula',
         historico: parseHistoricoArray(row.historico),
         porteObrigatorio: Boolean(row.porte_obrigatorio),
+        porteObrigatorioAnexos: parsePorteObrigatorioAnexos(row.porte_obrigatorio_anexos),
         created_at: row.created_at
       });
     }
@@ -1048,7 +1051,7 @@ export async function getComponentes(aeronaveId?: string): Promise<ComponenteCon
 export async function addComponente(comp: ComponenteControlado): Promise<ComponenteControlado> {
   try {
     const p = checkPool();
-    const { id, aeronaveId, nome, partNumber, serialNumber, limiteHoras, limiteDias, horasInstalacao, horasInstalacaoMotor, horasInstalacaoHelice, dataInstalacao, ultimaRevisaoHoras, ultimaRevisaoData, nomeAnexo, dadosAnexo, anexos, marca, condicao, oficinaExecutante, sistema, historico, porteObrigatorio } = comp;
+    const { id, aeronaveId, nome, partNumber, serialNumber, limiteHoras, limiteDias, horasInstalacao, horasInstalacaoMotor, horasInstalacaoHelice, dataInstalacao, ultimaRevisaoHoras, ultimaRevisaoData, nomeAnexo, dadosAnexo, anexos, marca, condicao, oficinaExecutante, sistema, historico, porteObrigatorio, porteObrigatorioAnexos } = comp;
     const anexosList = Array.isArray(anexos)
       ? anexos.filter(a => a && a.nome && a.dados && a.dados.startsWith('data:'))
       : (nomeAnexo && dadosAnexo ? [{ nome: nomeAnexo, dados: dadosAnexo }] : []);
@@ -1060,11 +1063,13 @@ export async function addComponente(comp: ComponenteControlado): Promise<Compone
     const historicoList = parseHistoricoArray(historico);
     const historicoJson = historicoList.length > 0 ? JSON.stringify(historicoList) : null;
     const isPorteObrigatorio = Boolean(porteObrigatorio);
+    const porteAnexosList = normalizePorteObrigatorioAnexos(porteObrigatorioAnexos);
+    const porteAnexosJson = porteAnexosList !== null ? JSON.stringify(porteAnexosList) : null;
 
     await p.query(
-      `INSERT INTO componentes (id, aeronave_id, nome, part_number, serial_number, limite_horas, limite_dias, horas_instalacao, horas_instalacao_motor, horas_instalacao_helice, data_instalacao, ultima_revisao_horas, ultima_revisao_data, nome_anexo, dados_anexo, anexos, anexos_meta, marca, condicao, oficina_executante, sistema, historico, porte_obrigatorio)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23)`,
-      [id, aeronaveId, nome, partNumber, serialNumber, limiteHoras, limiteDias, horasInstalacao, horasInstalacaoMotor || 0, horasInstalacaoHelice || 0, dataInstalacao, ultimaRevisaoHoras, ultimaRevisaoData, primaryNome, primaryDados, anexosJson, anexosMetaJson, marca || null, condicao || null, oficinaExecutante || null, sistema || 'celula', historicoJson, isPorteObrigatorio]
+      `INSERT INTO componentes (id, aeronave_id, nome, part_number, serial_number, limite_horas, limite_dias, horas_instalacao, horas_instalacao_motor, horas_instalacao_helice, data_instalacao, ultima_revisao_horas, ultima_revisao_data, nome_anexo, dados_anexo, anexos, anexos_meta, marca, condicao, oficina_executante, sistema, historico, porte_obrigatorio, porte_obrigatorio_anexos)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)`,
+      [id, aeronaveId, nome, partNumber, serialNumber, limiteHoras, limiteDias, horasInstalacao, horasInstalacaoMotor || 0, horasInstalacaoHelice || 0, dataInstalacao, ultimaRevisaoHoras, ultimaRevisaoData, primaryNome, primaryDados, anexosJson, anexosMetaJson, marca || null, condicao || null, oficinaExecutante || null, sistema || 'celula', historicoJson, isPorteObrigatorio, porteAnexosJson]
     );
     return {
       ...comp,
@@ -1072,7 +1077,8 @@ export async function addComponente(comp: ComponenteControlado): Promise<Compone
       nomeAnexo: undefined,
       dadosAnexo: undefined,
       historico: historicoList,
-      porteObrigatorio: isPorteObrigatorio
+      porteObrigatorio: isPorteObrigatorio,
+      porteObrigatorioAnexos: porteAnexosList
     };
   } catch (err: any) {
     setDbConnectionError('Erro ao adicionar componente: ' + err.message);
@@ -1083,7 +1089,7 @@ export async function addComponente(comp: ComponenteControlado): Promise<Compone
 export async function updateComponente(comp: ComponenteControlado): Promise<ComponenteControlado> {
   try {
     const p = checkPool();
-    const { id, aeronaveId, nome, partNumber, serialNumber, limiteHoras, limiteDias, horasInstalacao, horasInstalacaoMotor, horasInstalacaoHelice, dataInstalacao, ultimaRevisaoHoras, ultimaRevisaoData, nomeAnexo, dadosAnexo, anexos, marca, condicao, oficinaExecutante, sistema, historico, porteObrigatorio } = comp;
+    const { id, aeronaveId, nome, partNumber, serialNumber, limiteHoras, limiteDias, horasInstalacao, horasInstalacaoMotor, horasInstalacaoHelice, dataInstalacao, ultimaRevisaoHoras, ultimaRevisaoData, nomeAnexo, dadosAnexo, anexos, marca, condicao, oficinaExecutante, sistema, historico, porteObrigatorio, porteObrigatorioAnexos } = comp;
     const anexosList = await resolveAnexosForSave(p, 'componentes', id, anexos, nomeAnexo, dadosAnexo);
     const primaryNome = anexosList[0]?.nome || null;
     const primaryDados = anexosList[0]?.dados || null;
@@ -1091,6 +1097,8 @@ export async function updateComponente(comp: ComponenteControlado): Promise<Comp
     const anexosMeta = buildAnexosMeta(anexosList);
     const anexosMetaJson = JSON.stringify(anexosMeta);
     const isPorteObrigatorio = Boolean(porteObrigatorio);
+    const porteAnexosList = normalizePorteObrigatorioAnexos(porteObrigatorioAnexos);
+    const porteAnexosJson = porteAnexosList !== null ? JSON.stringify(porteAnexosList) : null;
 
     const existingRes = await queryWithRetry(() => p.query(
       'SELECT sistema, data_instalacao, ultima_revisao_data, horas_instalacao, horas_instalacao_motor, horas_instalacao_helice, oficina_executante, historico FROM componentes WHERE id = $1',
@@ -1120,8 +1128,8 @@ export async function updateComponente(comp: ComponenteControlado): Promise<Comp
     const historicoJson = historicoList.length > 0 ? JSON.stringify(historicoList) : null;
 
     await p.query(
-      `UPDATE componentes SET aeronave_id = $1, nome = $2, part_number = $3, serial_number = $4, limite_horas = $5, limite_dias = $6, horas_instalacao = $7, horas_instalacao_motor = $8, horas_instalacao_helice = $9, data_instalacao = $10, ultima_revisao_horas = $11, ultima_revisao_data = $12, nome_anexo = $13, dados_anexo = $14, anexos = $15, anexos_meta = $16, marca = $17, condicao = $18, oficina_executante = $19, sistema = $20, historico = $21, porte_obrigatorio = $22 WHERE id = $23`,
-      [aeronaveId, nome, partNumber, serialNumber, limiteHoras, limiteDias, horasInstalacao, horasInstalacaoMotor || 0, horasInstalacaoHelice || 0, dataInstalacao, ultimaRevisaoHoras, ultimaRevisaoData, primaryNome, primaryDados, anexosJson, anexosMetaJson, marca || null, condicao || null, oficinaExecutante || null, sistema || 'celula', historicoJson, isPorteObrigatorio, id]
+      `UPDATE componentes SET aeronave_id = $1, nome = $2, part_number = $3, serial_number = $4, limite_horas = $5, limite_dias = $6, horas_instalacao = $7, horas_instalacao_motor = $8, horas_instalacao_helice = $9, data_instalacao = $10, ultima_revisao_horas = $11, ultima_revisao_data = $12, nome_anexo = $13, dados_anexo = $14, anexos = $15, anexos_meta = $16, marca = $17, condicao = $18, oficina_executante = $19, sistema = $20, historico = $21, porte_obrigatorio = $22, porte_obrigatorio_anexos = $23 WHERE id = $24`,
+      [aeronaveId, nome, partNumber, serialNumber, limiteHoras, limiteDias, horasInstalacao, horasInstalacaoMotor || 0, horasInstalacaoHelice || 0, dataInstalacao, ultimaRevisaoHoras, ultimaRevisaoData, primaryNome, primaryDados, anexosJson, anexosMetaJson, marca || null, condicao || null, oficinaExecutante || null, sistema || 'celula', historicoJson, isPorteObrigatorio, porteAnexosJson, id]
     );
     return {
       ...comp,
@@ -1129,7 +1137,8 @@ export async function updateComponente(comp: ComponenteControlado): Promise<Comp
       nomeAnexo: undefined,
       dadosAnexo: undefined,
       historico: historicoList,
-      porteObrigatorio: isPorteObrigatorio
+      porteObrigatorio: isPorteObrigatorio,
+      porteObrigatorioAnexos: porteAnexosList
     };
   } catch (err: any) {
     setDbConnectionError('Erro ao atualizar componente: ' + err.message);
@@ -1148,6 +1157,24 @@ export async function deleteComponente(id: string): Promise<void> {
 }
 
 // LAUDOS, REVISÕES E CVA
+function parsePorteObrigatorioAnexos(raw: any): string[] | null {
+  if (raw === null || raw === undefined) return null;
+  try {
+    const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    if (Array.isArray(parsed)) {
+      return Array.from(new Set(parsed.map((x) => String(x || '').trim()).filter(Boolean)));
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function normalizePorteObrigatorioAnexos(raw: any): string[] | null {
+  if (!Array.isArray(raw)) return null;
+  return Array.from(new Set(raw.map((x) => String(x || '').trim()).filter(Boolean)));
+}
+
 function parseIdArray(raw: any): string[] {
   if (!raw) return [];
   try {
@@ -1883,6 +1910,7 @@ export async function getInspecoesPeriodicas(aeronaveId?: string): Promise<Inspe
       oficinaExecutante: row.oficina_executante || undefined,
       historico: parseHistoricoArray(row.historico),
       porteObrigatorio: Boolean(row.porte_obrigatorio),
+      porteObrigatorioAnexos: parsePorteObrigatorioAnexos(row.porte_obrigatorio_anexos),
       created_at: row.created_at
     }));
   } catch (err: any) {
@@ -1908,16 +1936,19 @@ export async function addInspecaoPeriodica(insp: InspecaoPeriodica): Promise<Ins
       horasMotorNaInspecao,
       oficinaExecutante,
       historico,
-      porteObrigatorio
+      porteObrigatorio,
+      porteObrigatorioAnexos
     } = insp;
 
     const historicoList = parseHistoricoArray(historico);
     const historicoJson = historicoList.length > 0 ? JSON.stringify(historicoList) : null;
     const isPorteObrigatorio = Boolean(porteObrigatorio);
+    const porteAnexosList = normalizePorteObrigatorioAnexos(porteObrigatorioAnexos);
+    const porteAnexosJson = porteAnexosList !== null ? JSON.stringify(porteAnexosList) : null;
 
     await p.query(
-      `INSERT INTO inspecoes_periodicas (id, aeronave_id, nome, sistema, conteudo, observacao, limite_horas, limite_dias, data_realizacao, horas_celula_na_inspecao, horas_motor_na_inspecao, oficina_executante, historico, porte_obrigatorio)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
+      `INSERT INTO inspecoes_periodicas (id, aeronave_id, nome, sistema, conteudo, observacao, limite_horas, limite_dias, data_realizacao, horas_celula_na_inspecao, horas_motor_na_inspecao, oficina_executante, historico, porte_obrigatorio, porte_obrigatorio_anexos)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
       [
         id,
         aeronaveId,
@@ -1932,10 +1963,11 @@ export async function addInspecaoPeriodica(insp: InspecaoPeriodica): Promise<Ins
         sistema === 'motor' ? (horasMotorNaInspecao || 0) : 0,
         oficinaExecutante || null,
         historicoJson,
-        isPorteObrigatorio
+        isPorteObrigatorio,
+        porteAnexosJson
       ]
     );
-    return { ...insp, historico: historicoList, porteObrigatorio: isPorteObrigatorio };
+    return { ...insp, historico: historicoList, porteObrigatorio: isPorteObrigatorio, porteObrigatorioAnexos: porteAnexosList };
   } catch (err: any) {
     setDbConnectionError('Erro ao adicionar inspeção periódica: ' + err.message);
     throw err;
@@ -1959,7 +1991,8 @@ export async function updateInspecaoPeriodica(insp: InspecaoPeriodica): Promise<
       horasMotorNaInspecao,
       oficinaExecutante,
       historico,
-      porteObrigatorio
+      porteObrigatorio,
+      porteObrigatorioAnexos
     } = insp;
 
     const existingRes = await p.query(
@@ -1987,9 +2020,11 @@ export async function updateInspecaoPeriodica(insp: InspecaoPeriodica): Promise<
     }
     const historicoJson = historicoList.length > 0 ? JSON.stringify(historicoList) : null;
     const isPorteObrigatorio = Boolean(porteObrigatorio);
+    const porteAnexosList = normalizePorteObrigatorioAnexos(porteObrigatorioAnexos);
+    const porteAnexosJson = porteAnexosList !== null ? JSON.stringify(porteAnexosList) : null;
 
     await p.query(
-      `UPDATE inspecoes_periodicas SET aeronave_id = $1, nome = $2, sistema = $3, conteudo = $4, observacao = $5, limite_horas = $6, limite_dias = $7, data_realizacao = $8, horas_celula_na_inspecao = $9, horas_motor_na_inspecao = $10, oficina_executante = $11, historico = $12, porte_obrigatorio = $13 WHERE id = $14`,
+      `UPDATE inspecoes_periodicas SET aeronave_id = $1, nome = $2, sistema = $3, conteudo = $4, observacao = $5, limite_horas = $6, limite_dias = $7, data_realizacao = $8, horas_celula_na_inspecao = $9, horas_motor_na_inspecao = $10, oficina_executante = $11, historico = $12, porte_obrigatorio = $13, porte_obrigatorio_anexos = $14 WHERE id = $15`,
       [
         aeronaveId,
         nome,
@@ -2004,10 +2039,11 @@ export async function updateInspecaoPeriodica(insp: InspecaoPeriodica): Promise<
         oficinaExecutante || null,
         historicoJson,
         isPorteObrigatorio,
+        porteAnexosJson,
         id
       ]
     );
-    return { ...insp, historico: historicoList, porteObrigatorio: isPorteObrigatorio };
+    return { ...insp, historico: historicoList, porteObrigatorio: isPorteObrigatorio, porteObrigatorioAnexos: porteAnexosList };
   } catch (err: any) {
     setDbConnectionError('Erro ao atualizar inspeção periódica: ' + err.message);
     throw err;

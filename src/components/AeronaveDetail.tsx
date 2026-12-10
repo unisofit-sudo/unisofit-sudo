@@ -68,6 +68,146 @@ const isSameAttachmentRef = (a: AnexoComponente, b: AnexoComponente): boolean =>
   (a.dados === b.dados ||
     (a.dados.startsWith('/api/arquivo/') && b.dados.startsWith('/api/arquivo/')));
 
+interface PorteAnexoOption {
+  key: string;
+  anexo: AnexoComponente;
+  origem: string;
+  sourceType: 'revisao' | 'componente';
+  revisaoId?: string;
+  revisaoData?: string;
+  isLatestRevisao?: boolean;
+}
+
+const buildComponentePorteOptions = (
+  compId: string | undefined,
+  directAnexos: AnexoComponente[],
+  revisoesList: RevisaoLaudo[]
+): PorteAnexoOption[] => {
+  const options: PorteAnexoOption[] = [];
+
+  const linkedRevs = compId
+    ? revisoesList
+        .filter(
+          (r) =>
+            r.componenteId === compId ||
+            (Array.isArray(r.componentesIds) && r.componentesIds.includes(compId))
+        )
+        .sort((a, b) => {
+          const dateCmp = (b.data || '').localeCompare(a.data || '');
+          if (dateCmp !== 0) return dateCmp;
+          return String(b.created_at || '').localeCompare(String(a.created_at || ''));
+        })
+    : [];
+
+  const newestRevWithFiles = linkedRevs.find((r) => {
+    const rFiles =
+      r.anexos && r.anexos.length > 0
+        ? r.anexos
+        : r.nomeAnexo && r.dadosAnexo
+        ? [{ nome: r.nomeAnexo, dados: r.dadosAnexo }]
+        : [];
+    return rFiles.length > 0;
+  });
+
+  for (const r of linkedRevs) {
+    const rFiles: AnexoComponente[] =
+      r.anexos && r.anexos.length > 0
+        ? r.anexos
+        : r.nomeAnexo && r.dadosAnexo
+        ? [{ nome: r.nomeAnexo, dados: r.dadosAnexo }]
+        : [];
+    rFiles.forEach((rf, idx) => {
+      const alreadyInOptions = options.some((o) => isSameAttachmentRef(o.anexo, rf));
+      if (!alreadyInOptions) {
+        options.push({
+          key: `rev:${r.id}:${idx}:${rf.nome}`,
+          anexo: rf,
+          origem: `${r.tipo === 'cva' ? 'CVA' : 'Revisão'} ${formatDataBR(r.data)}${
+            r.oficinaExecutante ? ` • ${r.oficinaExecutante}` : ''
+          }`,
+          sourceType: 'revisao',
+          revisaoId: r.id,
+          revisaoData: r.data,
+          isLatestRevisao: Boolean(newestRevWithFiles && r.id === newestRevWithFiles.id),
+        });
+      }
+    });
+  }
+
+  directAnexos.forEach((anexo, idx) => {
+    const alreadyInOptions = options.some((o) => isSameAttachmentRef(o.anexo, anexo));
+    if (!alreadyInOptions) {
+      options.push({
+        key: `comp:${idx}:${anexo.nome}`,
+        anexo,
+        origem: 'Anexo do Componente',
+        sourceType: 'componente',
+      });
+    }
+  });
+
+  return options;
+};
+
+const buildInspecaoPorteOptions = (
+  inspId: string | undefined,
+  revisoesList: RevisaoLaudo[]
+): PorteAnexoOption[] => {
+  if (!inspId) return [];
+  const options: PorteAnexoOption[] = [];
+
+  const linkedRevs = revisoesList
+    .filter((r) => Array.isArray(r.inspecoesIds) && r.inspecoesIds.includes(inspId))
+    .sort((a, b) => {
+      const dateCmp = (b.data || '').localeCompare(a.data || '');
+      if (dateCmp !== 0) return dateCmp;
+      return String(b.created_at || '').localeCompare(String(a.created_at || ''));
+    });
+
+  const newestRevWithFiles = linkedRevs.find((r) => {
+    const rFiles =
+      r.anexos && r.anexos.length > 0
+        ? r.anexos
+        : r.nomeAnexo && r.dadosAnexo
+        ? [{ nome: r.nomeAnexo, dados: r.dadosAnexo }]
+        : [];
+    return rFiles.length > 0;
+  });
+
+  for (const r of linkedRevs) {
+    const rFiles: AnexoComponente[] =
+      r.anexos && r.anexos.length > 0
+        ? r.anexos
+        : r.nomeAnexo && r.dadosAnexo
+        ? [{ nome: r.nomeAnexo, dados: r.dadosAnexo }]
+        : [];
+    rFiles.forEach((rf, idx) => {
+      const alreadyInOptions = options.some((o) => isSameAttachmentRef(o.anexo, rf));
+      if (!alreadyInOptions) {
+        options.push({
+          key: `rev:${r.id}:${idx}:${rf.nome}`,
+          anexo: rf,
+          origem: `${r.tipo === 'cva' ? 'CVA' : 'Revisão'} ${formatDataBR(r.data)}${
+            r.oficinaExecutante ? ` • ${r.oficinaExecutante}` : ''
+          }`,
+          sourceType: 'revisao',
+          revisaoId: r.id,
+          revisaoData: r.data,
+          isLatestRevisao: Boolean(newestRevWithFiles && r.id === newestRevWithFiles.id),
+        });
+      }
+    });
+  }
+
+  return options;
+};
+
+const getDefaultLatestPorteKeys = (options: PorteAnexoOption[]): string[] => {
+  const latestRevKeys = options.filter((o) => o.isLatestRevisao).map((o) => o.key);
+  if (latestRevKeys.length > 0) return latestRevKeys;
+  return options.map((o) => o.key);
+};
+
 interface AeronaveDetailProps {
   aeronave: Aeronave;
   cliente: Cliente;
@@ -170,6 +310,7 @@ export default function AeronaveDetail({
   const [compOficinaExecutante, setCompOficinaExecutante] = useState('');
   const [compCondicao, setCompCondicao] = useState<'novo' | 'overhaul'>('novo');
   const [compPorteObrigatorio, setCompPorteObrigatorio] = useState(false);
+  const [compPorteObrigatorioAnexos, setCompPorteObrigatorioAnexos] = useState<string[] | null>(null);
 
   const getAeronaveHoursForSistema = (sistema: 'celula' | 'motor' | 'helice') => {
     if (sistema === 'motor') return aeronave.horasMotor || 0;
@@ -191,6 +332,7 @@ export default function AeronaveDetail({
   const [inspHorasMotor, setInspHorasMotor] = useState(aeronave.horasMotor || 0);
   const [inspOficinaExecutante, setInspOficinaExecutante] = useState('');
   const [inspPorteObrigatorio, setInspPorteObrigatorio] = useState(false);
+  const [inspPorteObrigatorioAnexos, setInspPorteObrigatorioAnexos] = useState<string[] | null>(null);
 
   // Formulário: Nova Revisão / Carga de Laudo / Renovação de CVA
   const [isRevFormOpen, setIsRevFormOpen] = useState(false);
@@ -503,6 +645,12 @@ export default function AeronaveDetail({
         : (compUltimaRevisaoData || compDataInstalacao);
 
     const serializedCompAttachments = serializeAnexosForSave(compAttachments);
+    const compOptionsForSave = buildComponentePorteOptions(compEditing?.id, compAttachments, revisoes);
+    const resolvedCompPorteAnexos = compPorteObrigatorio
+      ? compPorteObrigatorioAnexos !== null
+        ? compPorteObrigatorioAnexos
+        : getDefaultLatestPorteKeys(compOptionsForSave)
+      : compPorteObrigatorioAnexos;
 
     const compPayload = {
       id: compEditing?.id,
@@ -525,7 +673,8 @@ export default function AeronaveDetail({
       condicao: compCondicao,
       oficinaExecutante: compOficinaExecutante.trim() || undefined,
       sistema: compSistema,
-      porteObrigatorio: compPorteObrigatorio
+      porteObrigatorio: compPorteObrigatorio,
+      porteObrigatorioAnexos: resolvedCompPorteAnexos
     };
 
     try {
@@ -575,6 +724,7 @@ export default function AeronaveDetail({
     setCompOficinaExecutante(c.oficinaExecutante || '');
     setCompCondicao(c.condicao || 'novo');
     setCompPorteObrigatorio(Boolean(c.porteObrigatorio));
+    setCompPorteObrigatorioAnexos(Array.isArray(c.porteObrigatorioAnexos) ? c.porteObrigatorioAnexos : null);
     setIsCompFormOpen(true);
   };
 
@@ -642,6 +792,22 @@ export default function AeronaveDetail({
 
   const handleRemoveCompAttachment = (index: number) => {
     setCompAttachments(prev => prev.filter((_, i) => i !== index));
+    setCompPorteObrigatorioAnexos((prev) => {
+      if (!prev) return prev;
+      return prev
+        .map((k) => {
+          if (!k.startsWith('comp:')) return k;
+          const rest = k.slice(5);
+          const sep = rest.indexOf(':');
+          if (sep === -1) return k;
+          const idx = Number(rest.slice(0, sep));
+          const nome = rest.slice(sep + 1);
+          if (idx === index) return null;
+          if (idx > index) return `comp:${idx - 1}:${nome}`;
+          return k;
+        })
+        .filter((k): k is string => k !== null);
+    });
   };
 
   const openNovoComponente = () => {
@@ -664,6 +830,7 @@ export default function AeronaveDetail({
     setCompOficinaExecutante('');
     setCompCondicao('novo');
     setCompPorteObrigatorio(false);
+    setCompPorteObrigatorioAnexos(null);
     setIsCompFormOpen(true);
   };
 
@@ -681,6 +848,7 @@ export default function AeronaveDetail({
     setInspHorasMotor(aeronave.horasMotor || 0);
     setInspOficinaExecutante('');
     setInspPorteObrigatorio(false);
+    setInspPorteObrigatorioAnexos(null);
     setIsInspFormOpen(true);
   };
 
@@ -697,12 +865,20 @@ export default function AeronaveDetail({
     setInspHorasMotor(insp.horasMotorNaInspecao || 0);
     setInspOficinaExecutante(insp.oficinaExecutante || '');
     setInspPorteObrigatorio(Boolean(insp.porteObrigatorio));
+    setInspPorteObrigatorioAnexos(Array.isArray(insp.porteObrigatorioAnexos) ? insp.porteObrigatorioAnexos : null);
     setIsInspFormOpen(true);
   };
 
   const handleSaveInspecao = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!inspNome.trim()) return;
+
+    const inspOptionsForSave = buildInspecaoPorteOptions(inspEditing?.id, revisoes);
+    const resolvedInspPorteAnexos = inspPorteObrigatorio
+      ? inspPorteObrigatorioAnexos !== null
+        ? inspPorteObrigatorioAnexos
+        : getDefaultLatestPorteKeys(inspOptionsForSave)
+      : inspPorteObrigatorioAnexos;
 
     const inspPayload = {
       id: inspEditing?.id,
@@ -717,7 +893,8 @@ export default function AeronaveDetail({
       horasCelulaNaInspecao: Number(inspHorasCelula || 0),
       horasMotorNaInspecao: inspSistema === 'motor' ? Number(inspHorasMotor || 0) : 0,
       oficinaExecutante: inspOficinaExecutante.trim() || undefined,
-      porteObrigatorio: inspPorteObrigatorio
+      porteObrigatorio: inspPorteObrigatorio,
+      porteObrigatorioAnexos: resolvedInspPorteAnexos
     };
 
     try {
@@ -2026,30 +2203,150 @@ export default function AeronaveDetail({
                    </div>
                 </div>
 
-                <label
-                  className={`flex items-start gap-3 p-4 rounded-xl border transition-all ${
-                    isCompReadOnly ? 'cursor-default' : 'cursor-pointer'
-                  } ${
-                    compPorteObrigatorio
-                      ? 'bg-amber-500/10 border-amber-500/40 text-amber-100'
-                      : 'bg-slate-950/40 border-slate-800 text-slate-300 hover:border-slate-700'
-                  }`}
-                >
-                  <input
-                    type="checkbox"
-                    checked={compPorteObrigatorio}
-                    onChange={(e) => setCompPorteObrigatorio(e.target.checked)}
-                    className="mt-0.5 h-4 w-4 rounded border-slate-600 bg-slate-900 text-amber-500 focus:ring-amber-500"
-                  />
-                  <div className="space-y-0.5">
-                    <span className="block text-xs font-bold text-white">
-                      Documento / Item de Porte Obrigatório a Bordo
-                    </span>
-                    <span className="block text-[11px] text-slate-400">
-                      Quando marcado, este componente e todos os PDFs anexados a ele ou às revisões/CVA vinculados ficam disponíveis para consulta do piloto junto ao Diário de Bordo.
-                    </span>
-                  </div>
-                </label>
+                <div className="space-y-3">
+                  <label
+                    className={`flex items-start gap-3 p-4 rounded-xl border transition-all ${
+                      isCompReadOnly ? 'cursor-default' : 'cursor-pointer'
+                    } ${
+                      compPorteObrigatorio
+                        ? 'bg-amber-500/10 border-amber-500/40 text-amber-100'
+                        : 'bg-slate-950/40 border-slate-800 text-slate-300 hover:border-slate-700'
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={compPorteObrigatorio}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setCompPorteObrigatorio(checked);
+                        if (checked && compPorteObrigatorioAnexos === null) {
+                          const opts = buildComponentePorteOptions(compEditing?.id, compAttachments, revisoes);
+                          setCompPorteObrigatorioAnexos(getDefaultLatestPorteKeys(opts));
+                        }
+                      }}
+                      className="mt-0.5 h-4 w-4 rounded border-slate-600 bg-slate-900 text-amber-500 focus:ring-amber-500"
+                    />
+                    <div className="space-y-0.5">
+                      <span className="block text-xs font-bold text-white">
+                        Documento / Item de Porte Obrigatório a Bordo
+                      </span>
+                      <span className="block text-[11px] text-slate-400">
+                        Quando marcado, selecione abaixo exatamente quais arquivos PDF devem aparecer para o piloto junto ao Diário de Bordo.
+                      </span>
+                    </div>
+                  </label>
+
+                  {compPorteObrigatorio && (() => {
+                    const porteOptions = buildComponentePorteOptions(compEditing?.id, compAttachments, revisoes);
+                    const effectiveKeys =
+                      compPorteObrigatorioAnexos !== null
+                        ? compPorteObrigatorioAnexos
+                        : getDefaultLatestPorteKeys(porteOptions);
+
+                    const togglePorteKey = (key: string) => {
+                      const next = effectiveKeys.includes(key)
+                        ? effectiveKeys.filter((k) => k !== key)
+                        : [...effectiveKeys, key];
+                      setCompPorteObrigatorioAnexos(next);
+                    };
+
+                    return (
+                      <div className="bg-slate-950/70 border border-amber-500/30 rounded-xl p-3.5 space-y-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <span className="block text-xs font-bold text-amber-200">
+                              Arquivos PDF exibidos no Porte Obrigatório ({effectiveKeys.filter((k) => porteOptions.some((o) => o.key === k)).length}/{porteOptions.length})
+                            </span>
+                            {compPorteObrigatorioAnexos === null && porteOptions.length > 0 && (
+                              <span className="block text-[10px] text-amber-300/80">
+                                Pré-selecionamos os arquivos mais recentes. Ajuste se necessário e clique em Salvar.
+                              </span>
+                            )}
+                          </div>
+                          {!isCompReadOnly && porteOptions.length > 0 && (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => setCompPorteObrigatorioAnexos(getDefaultLatestPorteKeys(porteOptions))}
+                                className="px-2 py-1 rounded-lg text-[10px] font-bold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 hover:bg-emerald-500/25 cursor-pointer transition-colors"
+                              >
+                                Só Última Revisão
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setCompPorteObrigatorioAnexos(porteOptions.map((o) => o.key))}
+                                className="px-2 py-1 rounded-lg text-[10px] font-bold bg-sky-500/15 text-sky-300 border border-sky-500/30 hover:bg-sky-500/25 cursor-pointer transition-colors"
+                              >
+                                Todos
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setCompPorteObrigatorioAnexos([])}
+                                className="px-2 py-1 rounded-lg text-[10px] font-bold bg-slate-800 text-slate-300 border border-slate-700 hover:bg-slate-700 cursor-pointer transition-colors"
+                              >
+                                Limpar
+                              </button>
+                            </div>
+                          )}
+                        </div>
+
+                        {porteOptions.length === 0 ? (
+                          <p className="text-[11px] text-slate-500 italic">
+                            Nenhum PDF anexado a este componente ou às revisões/CVA vinculados ainda.
+                          </p>
+                        ) : (
+                          <div className="space-y-1.5 max-h-56 overflow-y-auto pr-1">
+                            {porteOptions.map((opt) => {
+                              const checked = effectiveKeys.includes(opt.key);
+                              return (
+                                <div
+                                  key={`porte-opt-comp-${opt.key}`}
+                                  className={`flex items-center justify-between gap-2 px-3 py-2 rounded-lg border text-xs transition-colors ${
+                                    checked
+                                      ? 'bg-amber-500/10 border-amber-500/35 text-white'
+                                      : 'bg-slate-900/60 border-slate-800 text-slate-400'
+                                  }`}
+                                >
+                                  <label className={`flex items-center gap-2.5 min-w-0 flex-1 ${isCompReadOnly ? 'cursor-default' : 'cursor-pointer'}`}>
+                                    <input
+                                      type="checkbox"
+                                      checked={checked}
+                                      onChange={() => togglePorteKey(opt.key)}
+                                      className="h-3.5 w-3.5 rounded border-slate-600 bg-slate-900 text-amber-500 focus:ring-amber-500 flex-shrink-0"
+                                    />
+                                    <span className="truncate font-medium text-slate-200">{opt.anexo.nome}</span>
+                                    <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded border flex-shrink-0 ${
+                                      opt.sourceType === 'revisao'
+                                        ? 'bg-sky-500/15 text-sky-300 border-sky-500/25'
+                                        : 'bg-slate-800 text-slate-300 border-slate-700'
+                                    }`}>
+                                      {opt.origem}
+                                    </span>
+                                    {opt.isLatestRevisao && (
+                                      <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 flex-shrink-0">
+                                        Mais recente
+                                      </span>
+                                    )}
+                                  </label>
+                                  {!isCompReadOnly && (
+                                    <button
+                                      type="button"
+                                      onClick={() => setPdfPreview(opt.anexo)}
+                                      className="p-1 text-slate-400 hover:text-sky-400 rounded-md hover:bg-slate-800 transition-colors cursor-pointer flex-shrink-0"
+                                      title="Visualizar arquivo"
+                                    >
+                                      <Eye className="w-3.5 h-3.5" />
+                                    </button>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
+                </div>
 
                 <div className="space-y-2.5">
                   <label className="block text-xs font-semibold text-slate-400">
@@ -2503,6 +2800,7 @@ export default function AeronaveDetail({
                                         {c.porteObrigatorio && (
                                           <span className="text-[8px] px-1.5 py-0.5 rounded-full font-extrabold uppercase tracking-widest bg-amber-500/15 text-amber-300 border border-amber-500/35">
                                             Porte Obrigatório
+                                            {Array.isArray(c.porteObrigatorioAnexos) ? ` (${c.porteObrigatorioAnexos.length} PDF)` : ''}
                                           </span>
                                         )}
                                         {(() => {
@@ -2850,30 +3148,146 @@ export default function AeronaveDetail({
                       )}
                     </div>
 
-                    <label
-                      className={`flex items-start gap-3 p-4 rounded-xl border transition-all ${
-                        isInspReadOnly ? 'cursor-default' : 'cursor-pointer'
-                      } ${
-                        inspPorteObrigatorio
-                          ? 'bg-amber-500/10 border-amber-500/40 text-amber-100'
-                          : 'bg-slate-950/40 border-slate-800 text-slate-300 hover:border-slate-700'
-                      }`}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={inspPorteObrigatorio}
-                        onChange={(e) => setInspPorteObrigatorio(e.target.checked)}
-                        className="mt-0.5 h-4 w-4 rounded border-slate-600 bg-slate-900 text-amber-500 focus:ring-amber-500"
-                      />
-                      <div className="space-y-0.5">
-                        <span className="block text-xs font-bold text-white">
-                          Item / Documento de Porte Obrigatório a Bordo
-                        </span>
-                        <span className="block text-[11px] text-slate-400">
-                          Quando marcado, esta inspeção e os PDFs das revisões/CVA vinculados ficam disponíveis para consulta do piloto junto ao Diário de Bordo.
-                        </span>
-                      </div>
-                    </label>
+                    <div className="space-y-3">
+                      <label
+                        className={`flex items-start gap-3 p-4 rounded-xl border transition-all ${
+                          isInspReadOnly ? 'cursor-default' : 'cursor-pointer'
+                        } ${
+                          inspPorteObrigatorio
+                            ? 'bg-amber-500/10 border-amber-500/40 text-amber-100'
+                            : 'bg-slate-950/40 border-slate-800 text-slate-300 hover:border-slate-700'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={inspPorteObrigatorio}
+                          onChange={(e) => {
+                            const checked = e.target.checked;
+                            setInspPorteObrigatorio(checked);
+                            if (checked && inspPorteObrigatorioAnexos === null) {
+                              const opts = buildInspecaoPorteOptions(inspEditing?.id, revisoes);
+                              setInspPorteObrigatorioAnexos(getDefaultLatestPorteKeys(opts));
+                            }
+                          }}
+                          className="mt-0.5 h-4 w-4 rounded border-slate-600 bg-slate-900 text-amber-500 focus:ring-amber-500"
+                        />
+                        <div className="space-y-0.5">
+                          <span className="block text-xs font-bold text-white">
+                            Item / Documento de Porte Obrigatório a Bordo
+                          </span>
+                          <span className="block text-[11px] text-slate-400">
+                            Quando marcado, selecione abaixo exatamente quais PDFs das revisões/CVA vinculados devem aparecer para o piloto junto ao Diário de Bordo.
+                          </span>
+                        </div>
+                      </label>
+
+                      {inspPorteObrigatorio && (() => {
+                        const porteOptions = buildInspecaoPorteOptions(inspEditing?.id, revisoes);
+                        const effectiveKeys =
+                          inspPorteObrigatorioAnexos !== null
+                            ? inspPorteObrigatorioAnexos
+                            : getDefaultLatestPorteKeys(porteOptions);
+
+                        const togglePorteKey = (key: string) => {
+                          const next = effectiveKeys.includes(key)
+                            ? effectiveKeys.filter((k) => k !== key)
+                            : [...effectiveKeys, key];
+                          setInspPorteObrigatorioAnexos(next);
+                        };
+
+                        return (
+                          <div className="bg-slate-950/70 border border-amber-500/30 rounded-xl p-3.5 space-y-2.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div>
+                                <span className="block text-xs font-bold text-amber-200">
+                                  Arquivos PDF exibidos no Porte Obrigatório ({effectiveKeys.filter((k) => porteOptions.some((o) => o.key === k)).length}/{porteOptions.length})
+                                </span>
+                                {inspPorteObrigatorioAnexos === null && porteOptions.length > 0 && (
+                                  <span className="block text-[10px] text-amber-300/80">
+                                    Pré-selecionamos os arquivos mais recentes. Ajuste se necessário e clique em Salvar.
+                                  </span>
+                                )}
+                              </div>
+                              {!isInspReadOnly && porteOptions.length > 0 && (
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => setInspPorteObrigatorioAnexos(getDefaultLatestPorteKeys(porteOptions))}
+                                    className="px-2 py-1 rounded-lg text-[10px] font-bold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 hover:bg-emerald-500/25 cursor-pointer transition-colors"
+                                  >
+                                    Só Última Revisão
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setInspPorteObrigatorioAnexos(porteOptions.map((o) => o.key))}
+                                    className="px-2 py-1 rounded-lg text-[10px] font-bold bg-sky-500/15 text-sky-300 border border-sky-500/30 hover:bg-sky-500/25 cursor-pointer transition-colors"
+                                  >
+                                    Todos
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setInspPorteObrigatorioAnexos([])}
+                                    className="px-2 py-1 rounded-lg text-[10px] font-bold bg-slate-800 text-slate-300 border border-slate-700 hover:bg-slate-700 cursor-pointer transition-colors"
+                                  >
+                                    Limpar
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+
+                            {porteOptions.length === 0 ? (
+                              <p className="text-[11px] text-slate-500 italic">
+                                Nenhum PDF vinculado via Revisão ou CVA para esta inspeção ainda.
+                              </p>
+                            ) : (
+                              <div className="space-y-1.5 max-h-56 overflow-y-auto pr-1">
+                                {porteOptions.map((opt) => {
+                                  const checked = effectiveKeys.includes(opt.key);
+                                  return (
+                                    <div
+                                      key={`porte-opt-insp-${opt.key}`}
+                                      className={`flex items-center justify-between gap-2 px-3 py-2 rounded-lg border text-xs transition-colors ${
+                                        checked
+                                          ? 'bg-amber-500/10 border-amber-500/35 text-white'
+                                          : 'bg-slate-900/60 border-slate-800 text-slate-400'
+                                      }`}
+                                    >
+                                      <label className={`flex items-center gap-2.5 min-w-0 flex-1 ${isInspReadOnly ? 'cursor-default' : 'cursor-pointer'}`}>
+                                        <input
+                                          type="checkbox"
+                                          checked={checked}
+                                          onChange={() => togglePorteKey(opt.key)}
+                                          className="h-3.5 w-3.5 rounded border-slate-600 bg-slate-900 text-amber-500 focus:ring-amber-500 flex-shrink-0"
+                                        />
+                                        <span className="truncate font-medium text-slate-200">{opt.anexo.nome}</span>
+                                        <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/25 flex-shrink-0">
+                                          {opt.origem}
+                                        </span>
+                                        {opt.isLatestRevisao && (
+                                          <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 flex-shrink-0">
+                                            Mais recente
+                                          </span>
+                                        )}
+                                      </label>
+                                      {!isInspReadOnly && (
+                                        <button
+                                          type="button"
+                                          onClick={() => setPdfPreview(opt.anexo)}
+                                          className="p-1 text-slate-400 hover:text-sky-400 rounded-md hover:bg-slate-800 transition-colors cursor-pointer flex-shrink-0"
+                                          title="Visualizar arquivo"
+                                        >
+                                          <Eye className="w-3.5 h-3.5" />
+                                        </button>
+                                      )}
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })()}
+                    </div>
                   </fieldset>
 
                   {inspEditing && (() => {
@@ -3161,6 +3575,7 @@ export default function AeronaveDetail({
                                         {insp.porteObrigatorio && (
                                           <span className="text-[8px] px-1.5 py-0.5 rounded-full font-extrabold uppercase tracking-widest bg-amber-500/15 text-amber-300 border border-amber-500/35">
                                             Porte Obrigatório
+                                            {Array.isArray(insp.porteObrigatorioAnexos) ? ` (${insp.porteObrigatorioAnexos.length} PDF)` : ''}
                                           </span>
                                         )}
                                       </div>
@@ -3692,31 +4107,10 @@ export default function AeronaveDetail({
                             : c.nomeAnexo && c.dadosAnexo
                             ? [{ nome: c.nomeAnexo, dados: c.dadosAnexo }]
                             : [];
-                        const allFiles: Array<{ anexo: AnexoComponente; origem?: string }> = baseFiles.map((anexo) => ({
-                          anexo,
-                        }));
-
-                        for (const r of revisoes) {
-                          const isLinked =
-                            r.componenteId === c.id ||
-                            (Array.isArray(r.componentesIds) && r.componentesIds.includes(c.id));
-                          if (!isLinked) continue;
-                          const rFiles: AnexoComponente[] =
-                            r.anexos && r.anexos.length > 0
-                              ? r.anexos
-                              : r.nomeAnexo && r.dadosAnexo
-                              ? [{ nome: r.nomeAnexo, dados: r.dadosAnexo }]
-                              : [];
-                          for (const rf of rFiles) {
-                            const alreadyListed = allFiles.some((item) => isSameAttachmentRef(item.anexo, rf));
-                            if (!alreadyListed) {
-                              allFiles.push({
-                                anexo: rf,
-                                origem: `${r.tipo === 'cva' ? 'CVA' : 'Revisão'} ${formatDataBR(r.data)}`,
-                              });
-                            }
-                          }
-                        }
+                        const allOptions = buildComponentePorteOptions(c.id, baseFiles, revisoes);
+                        const allFiles = Array.isArray(c.porteObrigatorioAnexos)
+                          ? allOptions.filter((opt) => c.porteObrigatorioAnexos!.includes(opt.key))
+                          : allOptions;
 
                         return (
                           <div
@@ -3775,7 +4169,11 @@ export default function AeronaveDetail({
                                 Documentos PDF ({allFiles.length})
                               </span>
                               {allFiles.length === 0 ? (
-                                <p className="text-[11px] text-slate-500 italic">Nenhum PDF anexado a este item.</p>
+                                <p className="text-[11px] text-slate-500 italic">
+                                  {allOptions.length > 0 && Array.isArray(c.porteObrigatorioAnexos)
+                                    ? 'Nenhum arquivo selecionado para exibição no porte obrigatório.'
+                                    : 'Nenhum PDF anexado a este item.'}
+                                </p>
                               ) : (
                                 <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
                                   {allFiles.map((item, idx) => (
@@ -3788,7 +4186,7 @@ export default function AeronaveDetail({
                                           {isImageAnexo(item.anexo) ? 'IMG' : 'PDF'}
                                         </span>
                                         <span className="text-slate-200 truncate">{item.anexo.nome}</span>
-                                        {item.origem && (
+                                        {item.sourceType === 'revisao' && (
                                           <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/25 flex-shrink-0">
                                             {item.origem}
                                           </span>
@@ -3834,28 +4232,10 @@ export default function AeronaveDetail({
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                       {inspecoesPorteObrigatorio.map((insp) => {
                         const alerta = calcularAlertaInspecao(insp, aeronave);
-                        const linkedFiles: Array<{ anexo: AnexoComponente; origem: string }> = [];
-
-                        for (const r of revisoes) {
-                          const isLinked =
-                            Array.isArray(r.inspecoesIds) && r.inspecoesIds.includes(insp.id);
-                          if (!isLinked) continue;
-                          const rFiles: AnexoComponente[] =
-                            r.anexos && r.anexos.length > 0
-                              ? r.anexos
-                              : r.nomeAnexo && r.dadosAnexo
-                              ? [{ nome: r.nomeAnexo, dados: r.dadosAnexo }]
-                              : [];
-                          for (const rf of rFiles) {
-                            const alreadyListed = linkedFiles.some((item) => isSameAttachmentRef(item.anexo, rf));
-                            if (!alreadyListed) {
-                              linkedFiles.push({
-                                anexo: rf,
-                                origem: `${r.tipo === 'cva' ? 'CVA' : 'Revisão'} ${formatDataBR(r.data)}`,
-                              });
-                            }
-                          }
-                        }
+                        const allOptions = buildInspecaoPorteOptions(insp.id, revisoes);
+                        const linkedFiles = Array.isArray(insp.porteObrigatorioAnexos)
+                          ? allOptions.filter((opt) => insp.porteObrigatorioAnexos!.includes(opt.key))
+                          : allOptions;
 
                         return (
                           <div
@@ -3913,7 +4293,9 @@ export default function AeronaveDetail({
                               </span>
                               {linkedFiles.length === 0 ? (
                                 <p className="text-[11px] text-slate-500 italic">
-                                  Nenhum PDF vinculado via Revisão ou CVA ainda.
+                                  {allOptions.length > 0 && Array.isArray(insp.porteObrigatorioAnexos)
+                                    ? 'Nenhum arquivo selecionado para exibição no porte obrigatório.'
+                                    : 'Nenhum PDF vinculado via Revisão ou CVA ainda.'}
                                 </p>
                               ) : (
                                 <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">

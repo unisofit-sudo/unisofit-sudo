@@ -65,8 +65,19 @@ export function useOnlineStatus() {
       void refreshPending();
     };
 
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible' && navigator.onLine) {
+        void getPendingVoos().then((list) => {
+          if (list.length > 0) {
+            void triggerSync();
+          }
+        });
+      }
+    };
+
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
     window.addEventListener(OFFLINE_EVENTS.PENDING_CHANGED, handlePendingChanged);
     window.addEventListener(OFFLINE_EVENTS.SYNC_COMPLETE, handleSyncComplete);
 
@@ -81,6 +92,7 @@ export function useOnlineStatus() {
     return () => {
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener(OFFLINE_EVENTS.PENDING_CHANGED, handlePendingChanged);
       window.removeEventListener(OFFLINE_EVENTS.SYNC_COMPLETE, handleSyncComplete);
     };

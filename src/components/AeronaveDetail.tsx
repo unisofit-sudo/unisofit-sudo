@@ -12,8 +12,17 @@ import {
   queuePendingVoo,
   getPendingVoos,
   removePendingVoo,
+  resolveAnexoObjectUrl,
   OFFLINE_EVENTS,
 } from '../utils/offlineStore';
+import {
+  isImageAnexo,
+  getAnexoDownloadUrl,
+  isSameAttachmentRef,
+  buildComponentePorteOptions,
+  buildInspecaoPorteOptions,
+  getDefaultLatestPorteKeys,
+} from '../utils/porteObrigatorio';
 import {
   Wrench,
   Gauge,
@@ -43,18 +52,6 @@ import {
 
 const MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024; // 50MB
 
-const isImageAnexo = (anexo: { nome: string; dados: string; isImage?: boolean }): boolean =>
-  Boolean(
-    anexo.isImage ||
-      anexo.dados.startsWith('data:image/') ||
-      /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(anexo.nome || '')
-  );
-
-const getAnexoDownloadUrl = (anexo: { dados: string }): string =>
-  anexo.dados.startsWith('/api/arquivo/')
-    ? `${anexo.dados}${anexo.dados.includes('?') ? '&' : '?'}download=1`
-    : anexo.dados;
-
 const serializeAnexosForSave = (list: AnexoComponente[]): AnexoComponente[] =>
   list.map((a) => ({
     nome: a.nome,
@@ -62,151 +59,6 @@ const serializeAnexosForSave = (list: AnexoComponente[]): AnexoComponente[] =>
     ...(typeof a.preserveIndex === 'number' ? { preserveIndex: a.preserveIndex } : {}),
     ...(a.isImage ? { isImage: true } : {}),
   }));
-
-const isSameAttachmentRef = (a: AnexoComponente, b: AnexoComponente): boolean =>
-  a.nome === b.nome &&
-  (a.dados === b.dados ||
-    (a.dados.startsWith('/api/arquivo/') && b.dados.startsWith('/api/arquivo/')));
-
-interface PorteAnexoOption {
-  key: string;
-  anexo: AnexoComponente;
-  origem: string;
-  sourceType: 'revisao' | 'componente';
-  revisaoId?: string;
-  revisaoData?: string;
-  isLatestRevisao?: boolean;
-}
-
-const buildComponentePorteOptions = (
-  compId: string | undefined,
-  directAnexos: AnexoComponente[],
-  revisoesList: RevisaoLaudo[]
-): PorteAnexoOption[] => {
-  const options: PorteAnexoOption[] = [];
-
-  const linkedRevs = compId
-    ? revisoesList
-        .filter(
-          (r) =>
-            r.componenteId === compId ||
-            (Array.isArray(r.componentesIds) && r.componentesIds.includes(compId))
-        )
-        .sort((a, b) => {
-          const dateCmp = (b.data || '').localeCompare(a.data || '');
-          if (dateCmp !== 0) return dateCmp;
-          return String(b.created_at || '').localeCompare(String(a.created_at || ''));
-        })
-    : [];
-
-  const newestRevWithFiles = linkedRevs.find((r) => {
-    const rFiles =
-      r.anexos && r.anexos.length > 0
-        ? r.anexos
-        : r.nomeAnexo && r.dadosAnexo
-        ? [{ nome: r.nomeAnexo, dados: r.dadosAnexo }]
-        : [];
-    return rFiles.length > 0;
-  });
-
-  for (const r of linkedRevs) {
-    const rFiles: AnexoComponente[] =
-      r.anexos && r.anexos.length > 0
-        ? r.anexos
-        : r.nomeAnexo && r.dadosAnexo
-        ? [{ nome: r.nomeAnexo, dados: r.dadosAnexo }]
-        : [];
-    rFiles.forEach((rf, idx) => {
-      const alreadyInOptions = options.some((o) => isSameAttachmentRef(o.anexo, rf));
-      if (!alreadyInOptions) {
-        options.push({
-          key: `rev:${r.id}:${idx}:${rf.nome}`,
-          anexo: rf,
-          origem: `${r.tipo === 'cva' ? 'CVA' : 'Revisão'} ${formatDataBR(r.data)}${
-            r.oficinaExecutante ? ` • ${r.oficinaExecutante}` : ''
-          }`,
-          sourceType: 'revisao',
-          revisaoId: r.id,
-          revisaoData: r.data,
-          isLatestRevisao: Boolean(newestRevWithFiles && r.id === newestRevWithFiles.id),
-        });
-      }
-    });
-  }
-
-  directAnexos.forEach((anexo, idx) => {
-    const alreadyInOptions = options.some((o) => isSameAttachmentRef(o.anexo, anexo));
-    if (!alreadyInOptions) {
-      options.push({
-        key: `comp:${idx}:${anexo.nome}`,
-        anexo,
-        origem: 'Anexo do Componente',
-        sourceType: 'componente',
-      });
-    }
-  });
-
-  return options;
-};
-
-const buildInspecaoPorteOptions = (
-  inspId: string | undefined,
-  revisoesList: RevisaoLaudo[]
-): PorteAnexoOption[] => {
-  if (!inspId) return [];
-  const options: PorteAnexoOption[] = [];
-
-  const linkedRevs = revisoesList
-    .filter((r) => Array.isArray(r.inspecoesIds) && r.inspecoesIds.includes(inspId))
-    .sort((a, b) => {
-      const dateCmp = (b.data || '').localeCompare(a.data || '');
-      if (dateCmp !== 0) return dateCmp;
-      return String(b.created_at || '').localeCompare(String(a.created_at || ''));
-    });
-
-  const newestRevWithFiles = linkedRevs.find((r) => {
-    const rFiles =
-      r.anexos && r.anexos.length > 0
-        ? r.anexos
-        : r.nomeAnexo && r.dadosAnexo
-        ? [{ nome: r.nomeAnexo, dados: r.dadosAnexo }]
-        : [];
-    return rFiles.length > 0;
-  });
-
-  for (const r of linkedRevs) {
-    const rFiles: AnexoComponente[] =
-      r.anexos && r.anexos.length > 0
-        ? r.anexos
-        : r.nomeAnexo && r.dadosAnexo
-        ? [{ nome: r.nomeAnexo, dados: r.dadosAnexo }]
-        : [];
-    rFiles.forEach((rf, idx) => {
-      const alreadyInOptions = options.some((o) => isSameAttachmentRef(o.anexo, rf));
-      if (!alreadyInOptions) {
-        options.push({
-          key: `rev:${r.id}:${idx}:${rf.nome}`,
-          anexo: rf,
-          origem: `${r.tipo === 'cva' ? 'CVA' : 'Revisão'} ${formatDataBR(r.data)}${
-            r.oficinaExecutante ? ` • ${r.oficinaExecutante}` : ''
-          }`,
-          sourceType: 'revisao',
-          revisaoId: r.id,
-          revisaoData: r.data,
-          isLatestRevisao: Boolean(newestRevWithFiles && r.id === newestRevWithFiles.id),
-        });
-      }
-    });
-  }
-
-  return options;
-};
-
-const getDefaultLatestPorteKeys = (options: PorteAnexoOption[]): string[] => {
-  const latestRevKeys = options.filter((o) => o.isLatestRevisao).map((o) => o.key);
-  if (latestRevKeys.length > 0) return latestRevKeys;
-  return options.map((o) => o.key);
-};
 
 interface AeronaveDetailProps {
   aeronave: Aeronave;
@@ -370,6 +222,49 @@ export default function AeronaveDetail({
   const [cadSaving, setCadSaving] = useState(false);
   const [cadDeleteConfirmId, setCadDeleteConfirmId] = useState<string | null>(null);
   const [pdfPreview, setPdfPreview] = useState<AnexoComponente | null>(null);
+  const [pdfPreviewUrl, setPdfPreviewUrl] = useState<string | null>(null);
+  const [pdfPreviewLoading, setPdfPreviewLoading] = useState(false);
+  const [pdfPreviewError, setPdfPreviewError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!pdfPreview) {
+      setPdfPreviewUrl(null);
+      setPdfPreviewError(null);
+      setPdfPreviewLoading(false);
+      return;
+    }
+
+    let cancelled = false;
+    let revokeFn: (() => void) | null = null;
+    setPdfPreviewLoading(true);
+    setPdfPreviewError(null);
+    setPdfPreviewUrl(null);
+
+    void resolveAnexoObjectUrl(pdfPreview, aeronave.id)
+      .then((res) => {
+        if (cancelled) {
+          res.revoke();
+          return;
+        }
+        revokeFn = res.revoke;
+        setPdfPreviewUrl(res.objectUrl);
+      })
+      .catch((err: any) => {
+        if (!cancelled) {
+          setPdfPreviewError(err?.message || 'Não foi possível carregar o documento.');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setPdfPreviewLoading(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+      if (revokeFn) revokeFn();
+    };
+  }, [pdfPreview, aeronave.id]);
 
   // --- CARGA DE DADOS (COM CACHE OFFLINE + FILA DE VOOS PENDENTES) ---
   const fetchData = useCallback(async () => {
@@ -5754,14 +5649,16 @@ export default function AeronaveDetail({
                 <span className="text-sm font-semibold text-white truncate">{pdfPreview.nome}</span>
               </div>
               <div className="flex items-center gap-2 flex-shrink-0">
-                <a
-                  href={getAnexoDownloadUrl(pdfPreview)}
-                  download={pdfPreview.nome}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-sky-300 bg-sky-500/10 hover:bg-sky-500/20 border border-sky-500/25 rounded-lg transition-colors"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  Baixar Arquivo
-                </a>
+                {(pdfPreviewUrl || pdfPreview.dados) && (
+                  <a
+                    href={pdfPreviewUrl || getAnexoDownloadUrl(pdfPreview)}
+                    download={pdfPreview.nome}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-sky-300 bg-sky-500/10 hover:bg-sky-500/20 border border-sky-500/25 rounded-lg transition-colors"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    Baixar Arquivo
+                  </a>
+                )}
                 <button
                   type="button"
                   onClick={() => setPdfPreview(null)}
@@ -5772,20 +5669,29 @@ export default function AeronaveDetail({
                 </button>
               </div>
             </div>
-            <div className="p-3 bg-slate-950 flex items-center justify-center">
-              {isImageAnexo(pdfPreview) ? (
+            <div className="p-3 bg-slate-950 flex items-center justify-center min-h-[300px]">
+              {pdfPreviewLoading ? (
+                <div className="text-xs text-slate-400 py-12 font-mono">
+                  Carregando documento...
+                </div>
+              ) : pdfPreviewError ? (
+                <div className="text-center max-w-md py-12 px-4 space-y-2">
+                  <AlertTriangle className="w-8 h-8 text-amber-400 mx-auto" />
+                  <p className="text-xs text-amber-200 leading-relaxed">{pdfPreviewError}</p>
+                </div>
+              ) : pdfPreviewUrl && isImageAnexo(pdfPreview) ? (
                 <img
-                  src={pdfPreview.dados}
+                  src={pdfPreviewUrl}
                   alt={pdfPreview.nome}
                   className="max-h-[75vh] max-w-full rounded-xl object-contain"
                 />
-              ) : (
+              ) : pdfPreviewUrl ? (
                 <iframe
-                  src={pdfPreview.dados}
+                  src={pdfPreviewUrl}
                   title={pdfPreview.nome}
                   className="w-full h-[75vh] rounded-xl bg-white"
                 />
-              )}
+              ) : null}
             </div>
           </div>
         </div>

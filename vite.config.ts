@@ -56,8 +56,32 @@ export default defineConfig(() => {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,jpg,jpeg,woff2}'],
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           navigateFallback: '/index.html',
-          navigateFallbackDenylist: [/^\/api/],
+          navigateFallbackDenylist: [/^\/api/, /\.webmanifest$/],
           runtimeCaching: [
+            {
+              urlPattern: /\/piloto-manifest\.webmanifest$/i,
+              handler: 'StaleWhileRevalidate',
+              options: {
+                cacheName: 'piloto-manifest-cache',
+                cacheableResponse: {
+                  statuses: [0, 200],
+                },
+              },
+            },
+            {
+              urlPattern: /\/api\/arquivo\/.*/i,
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'loggy-pdf-cache',
+                expiration: {
+                  maxEntries: 200,
+                  maxAgeSeconds: 60 * 60 * 24 * 60,
+                },
+                cacheableResponse: {
+                  statuses: [0, 200],
+                },
+              },
+            },
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
               handler: 'CacheFirst',

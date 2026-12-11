@@ -8,6 +8,7 @@ import { Cliente, Aeronave } from './types';
 import ClientesList from './components/ClientesList';
 import AeronavesList from './components/AeronavesList';
 import AeronaveDetail from './components/AeronaveDetail';
+import PilotMobileView from './components/PilotMobileView';
 import { PilotosModal } from './components/PilotosModal';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
@@ -17,6 +18,7 @@ import {
   getAeronavesCache,
   saveAeronavesCache,
   saveAeronaveDetailCache,
+  syncAircraftOfflinePackage,
   getPendingVoos,
   syncPendingVoos,
   applyPendingVoosToAeronavesList,
@@ -34,9 +36,13 @@ import {
   LogOut,
   User,
   Compass,
+  Smartphone,
 } from 'lucide-react';
 
 export default function App() {
+  const isPilotAppMode =
+    typeof window !== 'undefined' && window.location.pathname.startsWith('/piloto');
+
   const [clientes, setClientes] = useState<Cliente[]>([]);
   const [aeronaves, setAeronaves] = useState<Aeronave[]>([]);
   const [selectedCliente, setSelectedCliente] = useState<Cliente | null>(null);
@@ -98,7 +104,11 @@ export default function App() {
       const res = await fetch('/api/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: loginEmail, password: loginPassword })
+        body: JSON.stringify({
+          email: loginEmail,
+          password: loginPassword,
+          onlyPilot: isPilotAppMode,
+        })
       });
       const data = await res.json();
       if (res.ok && data.success) {
@@ -231,6 +241,10 @@ export default function App() {
 
     for (const aero of targetList) {
       try {
+        if (cachedRole === 'piloto') {
+          await syncAircraftOfflinePackage(aero.id);
+          continue;
+        }
         const [compRes, inspRes, voosRes, revRes, cadRes] = await Promise.all([
           fetch(`/api/componentes?aeronaveId=${aero.id}`),
           fetch(`/api/inspecoes-periodicas?aeronaveId=${aero.id}`),
@@ -513,8 +527,8 @@ export default function App() {
     }
   };
 
-  // Se não estiver autenticado, renderiza a tela de login primeiro
-  if (!userRole) {
+  // Se não estiver autenticado (ou se acessou /piloto com sessão de outro perfil), renderiza a tela de login
+  if (!userRole || (isPilotAppMode && userRole !== 'piloto')) {
     return (
       <div className="min-h-screen bg-gradient-to-b from-[#09101f] to-[#040812] text-slate-100 flex flex-col justify-between items-center p-6 relative font-sans overflow-hidden">
         {/* Glow Effects */}
@@ -527,20 +541,38 @@ export default function App() {
               <img src={loggyLogo} alt="Loggy Logo" className="w-full h-full object-cover" referrerPolicy="no-referrer" />
             </div>
             <h1 className="font-display font-black text-white tracking-wider text-4xl">
-              LOGGY
+              {isPilotAppMode ? 'LOGGY PILOTO' : 'LOGGY'}
             </h1>
-            <p className="text-xs text-blue-400 font-bold uppercase tracking-[0.2em] mt-1.5">Descomplicando.....</p>
+            <p className="text-xs text-blue-400 font-bold uppercase tracking-[0.2em] mt-1.5">
+              {isPilotAppMode ? 'Diário de Bordo & Documentos Offline' : 'Descomplicando.....'}
+            </p>
           </div>
 
           <div className="bg-slate-900/90 backdrop-blur-md border border-slate-800/80 rounded-2xl p-6 sm:p-8 text-left space-y-5 shadow-2xl">
             <div className="border-b border-slate-800/60 pb-3">
-              <h2 className="font-display font-bold text-white text-lg">Área de Acesso</h2>
-              <p className="text-xs text-slate-400 mt-1">Insira suas credenciais para gerenciar a frota</p>
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="font-display font-bold text-white text-lg">
+                  {isPilotAppMode ? 'Acesso do Piloto' : 'Área de Acesso'}
+                </h2>
+                {isPilotAppMode && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-sky-500/15 border border-sky-500/30 text-[10px] font-bold text-sky-300">
+                    <Smartphone className="w-3 h-3" />
+                    App Celular
+                  </span>
+                )}
+              </div>
+              <p className="text-xs text-slate-400 mt-1">
+                {isPilotAppMode
+                  ? 'Entre com seu Código ANAC (6 dígitos) e senha para lançar voos e consultar documentos obrigatórios offline.'
+                  : 'Insira suas credenciais para gerenciar a frota'}
+              </p>
             </div>
 
             <form onSubmit={handleLogin} className="space-y-4">
               <div>
-                <label className="block text-xs font-semibold text-slate-400 uppercase tracking-wider mb-1.5">E-mail ou Código ANAC (Login)</label>
+                <label className="block text-xs font-semibold text-slate-400 uppercase tracking-wider mb-1.5">
+                  {isPilotAppMode ? 'Código ANAC (6 dígitos) ou E-mail' : 'E-mail ou Código ANAC (Login)'}
+                </label>
                 <div className="relative">
                   <User className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
@@ -549,7 +581,11 @@ export default function App() {
                     autoComplete="username"
                     value={loginEmail}
                     onChange={(e) => setLoginEmail(e.target.value)}
-                    placeholder="Ex: seuemail@provedor.com ou CANAC (6 dígitos)"
+                    placeholder={
+                      isPilotAppMode
+                        ? 'Ex: 123456 (Código ANAC)'
+                        : 'Ex: seuemail@provedor.com ou CANAC (6 dígitos)'
+                    }
                     className="w-full bg-slate-950 border border-slate-700/80 rounded-xl pl-9 pr-3 py-2.5 text-xs focus:outline-none focus:border-blue-500 text-slate-200 placeholder-slate-600"
                     disabled={isLoggingIn}
                   />
@@ -589,14 +625,38 @@ export default function App() {
                     <span className="h-3 w-3 border-2 border-white border-t-transparent rounded-full animate-spin"></span>
                     Autenticando...
                   </>
+                ) : isPilotAppMode ? (
+                  'Entrar no App do Piloto'
                 ) : (
                   'Entrar no Painel'
                 )}
               </button>
             </form>
 
-            <div className="pt-2 flex justify-center">
-              <PWAInstallButton />
+            <div className="pt-2 space-y-2.5">
+              <PWAInstallButton
+                label={isPilotAppMode ? 'Instalar App Piloto no Celular' : 'Instalar App'}
+                alwaysShowGuideFallback={isPilotAppMode}
+                fullWidth={isPilotAppMode}
+              />
+              <div className="text-center pt-1 border-t border-slate-800/70">
+                {isPilotAppMode ? (
+                  <a
+                    href="/"
+                    className="text-[11px] font-semibold text-slate-400 hover:text-sky-400 transition-colors"
+                  >
+                    Acessar painel completo (Proprietário / Oficina)
+                  </a>
+                ) : (
+                  <a
+                    href="/piloto"
+                    className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-sky-400 hover:text-sky-300 transition-colors"
+                  >
+                    <Smartphone className="w-3.5 h-3.5" />
+                    Abrir App Mobile do Piloto (Offline)
+                  </a>
+                )}
+              </div>
             </div>
           </div>
         </div>
@@ -890,7 +950,10 @@ export default function App() {
                   <span className="hidden sm:inline">Pilotos</span>
                 </button>
               )}
-              <PWAInstallButton />
+              <PWAInstallButton
+                label={userRole === 'piloto' ? 'Instalar App' : 'Instalar App'}
+                alwaysShowGuideFallback={userRole === 'piloto'}
+              />
               <button
                 onClick={handleLogout}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-red-950/20 hover:bg-red-950/60 border border-red-900/40 text-[11px] font-semibold text-red-400 transition-all cursor-pointer"
@@ -907,28 +970,52 @@ export default function App() {
       <OfflineIndicator />
 
       {/* Main Container */}
-      <main className="flex-1 max-w-7xl w-full mx-auto p-4 sm:p-6" id="app-workspace">
+      <main
+        className={`flex-1 w-full mx-auto ${
+          userRole === 'piloto' ? 'max-w-lg p-3 sm:p-5' : 'max-w-7xl p-4 sm:p-6'
+        }`}
+        id="app-workspace"
+      >
         {effectiveSelectedAeronave ? (
-          /* WORKSPACE INDIVIDUAL DE UMA AERONAVE COM MAPA DE COMPONENTES, HISTÓRICO, LAUDOS E UPLOADS */
-          <div className="space-y-4 animate-fade-in">
-            {!(userRole === 'piloto' && clientAeronaves.length <= 1) && (
+          userRole === 'piloto' ? (
+            <div className="space-y-3 animate-fade-in">
+              {clientAeronaves.length > 1 && (
+                <button
+                  onClick={() => setSelectedAeronave(null)}
+                  className="inline-flex items-center gap-2 text-xs font-bold text-slate-300 hover:text-blue-400 bg-slate-900/70 border border-slate-800 px-3.5 py-2 rounded-xl cursor-pointer transition-all"
+                  id="btn-voltar-frota"
+                >
+                  <ArrowLeft className="w-4 h-4 text-blue-400" />
+                  Trocar Aeronave
+                </button>
+              )}
+              <PilotMobileView
+                aeronave={effectiveSelectedAeronave}
+                cliente={selectedCliente!}
+                onRefreshAeronave={handleRefreshAeronave}
+                pilotoUser={pilotoUser}
+              />
+            </div>
+          ) : (
+            /* WORKSPACE INDIVIDUAL DE UMA AERONAVE COM MAPA DE COMPONENTES, HISTÓRICO, LAUDOS E UPLOADS */
+            <div className="space-y-4 animate-fade-in">
               <button
                 onClick={() => setSelectedAeronave(null)}
                 className="inline-flex items-center gap-2 text-xs font-bold text-slate-300 hover:text-blue-400 bg-slate-900/50 border border-slate-800/50 px-4 py-2.5 rounded-xl cursor-pointer transition-all shadow-md hover:border-slate-700/50"
                 id="btn-voltar-frota"
               >
                 <ArrowLeft className="w-4 h-4 text-blue-400" />
-                {userRole === 'piloto' ? 'Trocar Aeronave' : 'Voltar para a Frota de Aeronaves'}
+                Voltar para a Frota de Aeronaves
               </button>
-            )}
-            <AeronaveDetail
-              aeronave={effectiveSelectedAeronave}
-              cliente={selectedCliente!}
-              onRefreshAeronave={handleRefreshAeronave}
-              userRole={userRole}
-              pilotoUser={pilotoUser}
-            />
-          </div>
+              <AeronaveDetail
+                aeronave={effectiveSelectedAeronave}
+                cliente={selectedCliente!}
+                onRefreshAeronave={handleRefreshAeronave}
+                userRole={userRole}
+                pilotoUser={pilotoUser}
+              />
+            </div>
+          )
         ) : (
           /* PAINEL INICIAL: SELECIONE CLIENTE -> GERENCIE AERONAVES */
           <div className="space-y-6">
@@ -997,11 +1084,13 @@ export default function App() {
       )}
 
       {/* Rodapé do Sistema */}
-      <footer className="bg-slate-950 border-t border-slate-900 mt-12 py-6 px-6 text-xs text-center text-slate-500" id="app-footer">
-        <div className="max-w-7xl mx-auto">
-          <p>© {new Date().getFullYear()} Loggy - Descomplicando..... • Sistema de Controle de Manutenção Aeronáutica.</p>
-        </div>
-      </footer>
+      {!(userRole === 'piloto' && effectiveSelectedAeronave) && (
+        <footer className="bg-slate-950 border-t border-slate-900 mt-12 py-6 px-6 text-xs text-center text-slate-500" id="app-footer">
+          <div className="max-w-7xl mx-auto">
+            <p>© {new Date().getFullYear()} Loggy - Descomplicando..... • Sistema de Controle de Manutenção Aeronáutica.</p>
+          </div>
+        </footer>
+      )}
     </div>
   );
 }

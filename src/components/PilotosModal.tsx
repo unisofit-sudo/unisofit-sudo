@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { Cliente, UsuarioPiloto } from '../types';
-import { User, Mail, Lock, Clock, Edit2, Trash2, Compass } from 'lucide-react';
+import { User, Mail, Lock, Clock, Edit2, Trash2, Compass, Smartphone, Copy, Check } from 'lucide-react';
 
 interface PilotosModalProps {
   cliente: Cliente;
@@ -19,6 +19,20 @@ export function PilotosModal({ cliente, onClose }: PilotosModalProps) {
   const [tipoPrazo, setTipoPrazo] = useState<'indeterminado' | 'determinado'>('indeterminado');
   const [prazoAcesso, setPrazoAcesso] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const [copiedPilotLink, setCopiedPilotLink] = useState(false);
+
+  const pilotAppUrl =
+    typeof window !== 'undefined' ? `${window.location.origin}/piloto` : '/piloto';
+
+  const handleCopyPilotLink = async () => {
+    try {
+      await navigator.clipboard.writeText(pilotAppUrl);
+      setCopiedPilotLink(true);
+      window.setTimeout(() => setCopiedPilotLink(false), 2500);
+    } catch {
+      // ignore clipboard restrictions
+    }
+  };
 
   const fetchPilotos = useCallback(async () => {
     setLoading(true);
@@ -163,8 +177,36 @@ export function PilotosModal({ cliente, onClose }: PilotosModalProps) {
             </h4>
             <p className="text-[11px] text-slate-400 leading-relaxed">
               Ao entrar com o <strong className="text-slate-200">Código ANAC (6 números)</strong> e senha (no celular ou computador), o piloto visualizará{' '}
-              <strong className="text-slate-200">apenas o Diário de Bordo</strong> das aeronaves deste cliente.
+              <strong className="text-slate-200">apenas o Diário de Bordo e Documentos de Porte Obrigatório</strong> das aeronaves deste cliente.
             </p>
+            <div className="bg-sky-500/10 border border-sky-500/25 rounded-xl p-3 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 text-[11px] font-bold text-sky-300">
+                  <Smartphone className="w-3.5 h-3.5" />
+                  Link do App no Celular (Offline)
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void handleCopyPilotLink()}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 text-[10px] font-bold text-sky-200 cursor-pointer transition-colors"
+                >
+                  {copiedPilotLink ? (
+                    <>
+                      <Check className="w-3 h-3 text-emerald-400" />
+                      Copiado!
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3 h-3" />
+                      Copiar Link
+                    </>
+                  )}
+                </button>
+              </div>
+              <p className="text-[10px] font-mono text-slate-300 break-all select-all">
+                {pilotAppUrl}
+              </p>
+            </div>
 
             <form onSubmit={handleSave} className="space-y-3">
               <div>

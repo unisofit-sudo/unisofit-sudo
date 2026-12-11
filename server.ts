@@ -1,4 +1,5 @@
 import express from 'express';
+import fs from 'fs';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
 import {
@@ -71,6 +72,45 @@ async function startServer() {
     });
   });
 
+  // Web App Manifest dedicado para o App Mobile do Piloto
+  app.get('/piloto-manifest.webmanifest', (req, res) => {
+    res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    res.json({
+      id: '/piloto',
+      name: 'LOGGY Piloto - Diário e Documentos',
+      short_name: 'LOGGY Piloto',
+      description: 'Aplicativo do piloto para Diário de Bordo e Documentos de Porte Obrigatório offline.',
+      theme_color: '#0f172a',
+      background_color: '#020617',
+      display: 'standalone',
+      orientation: 'portrait-primary',
+      start_url: '/piloto',
+      scope: '/',
+      lang: 'pt-BR',
+      icons: [
+        {
+          src: '/pwa-192x192.png',
+          sizes: '192x192',
+          type: 'image/png',
+          purpose: 'any',
+        },
+        {
+          src: '/pwa-512x512.png',
+          sizes: '512x512',
+          type: 'image/png',
+          purpose: 'any',
+        },
+        {
+          src: '/pwa-maskable-512x512.png',
+          sizes: '512x512',
+          type: 'image/png',
+          purpose: 'maskable',
+        },
+      ],
+    });
+  });
+
   // Reconfigurar conexão do banco em tempo de execução
   app.post('/api/config-database', async (req, res) => {
     const { databaseUrl } = req.body;
@@ -88,16 +128,23 @@ async function startServer() {
 
   // Login da aplicação
   app.post('/api/login', async (req, res) => {
-    const { email, password } = req.body;
+    const { email, password, onlyPilot } = req.body;
     if (!email || !password) {
       return res.status(400).json({ success: false, error: 'Login (E-mail ou Código ANAC) e senha são obrigatórios.' });
     }
 
     const rawIdentifier = String(email).trim();
     const cleanEmail = rawIdentifier.toLowerCase();
+    const restrictToPilot = Boolean(onlyPilot);
 
     // 1. Verifica se é administrador
     if (cleanEmail === 'lucas.trombeta@unisofit.com.br' && password === 'Unis0fit2011@') {
+      if (restrictToPilot) {
+        return res.status(403).json({
+          success: false,
+          error: 'Acesso restrito a Pilotos neste aplicativo. Utilize seu Código ANAC (6 dígitos) ou e-mail de piloto.',
+        });
+      }
       return res.json({
         success: true,
         role: 'admin',
@@ -110,14 +157,56 @@ async function startServer() {
       });
     }
 
-    // 2. Busca na base de clientes
+    // 2. Busca na base de clientes e pilotos
     try {
       const clientes = await getClientes();
+
+      // Se modo exclusivo Piloto, verifica piloto primeiro (caso e-mail coincida)
+      const isCanacFormat = /^\d{6}$/.test(rawIdentifier.replace(/\s+/g, ''));
+      const pilotoUser = isCanacFormat
+        ? await getUsuarioPilotoByCanac(rawIdentifier)
+        : (cleanEmail.includes('@') ? await getUsuarioPilotoByEmail(cleanEmail) : null);
+
+      if (restrictToPilot && pilotoUser && pilotoUser.senha === password) {
+        if (pilotoUser.tipoPrazo === 'determinado' && pilotoUser.prazoAcesso) {
+          const today = new Date().toISOString().split('T')[0];
+          if (pilotoUser.prazoAcesso < today) {
+            return res.status(403).json({
+              success: false,
+              error: `Acesso expirado! O período concedido para este piloto terminou em ${pilotoUser.prazoAcesso.split('-').reverse().join('/')}.`
+            });
+          }
+        }
+
+        const ownerClient = clientes.find(c => c.id === pilotoUser.clienteId);
+        if (!ownerClient) {
+          return res.status(404).json({ success: false, error: 'Cliente proprietário associado a este piloto não encontrado.' });
+        }
+
+        return res.json({
+          success: true,
+          role: 'piloto',
+          user: ownerClient,
+          pilotoUser: {
+            id: pilotoUser.id,
+            nome: pilotoUser.nome,
+            email: pilotoUser.email || '',
+            canac: pilotoUser.canac || ''
+          }
+        });
+      }
+
       const matchedClient = clientes.find(
         c => c.email.trim().toLowerCase() === cleanEmail && (c.senha || '') === password
       );
 
       if (matchedClient) {
+        if (restrictToPilot) {
+          return res.status(403).json({
+            success: false,
+            error: 'Acesso restrito a Pilotos neste aplicativo. Utilize seu Código ANAC (6 dígitos) ou e-mail de piloto.',
+          });
+        }
         return res.json({
           success: true,
           role: 'cliente',
@@ -128,6 +217,12 @@ async function startServer() {
       // 3. Busca na base de usuários de oficina (acesso à documentação)
       const oficinaUser = await getUsuarioOficinaByEmail(cleanEmail);
       if (oficinaUser && oficinaUser.senha === password) {
+        if (restrictToPilot) {
+          return res.status(403).json({
+            success: false,
+            error: 'Acesso restrito a Pilotos neste aplicativo. Utilize seu Código ANAC (6 dígitos) ou e-mail de piloto.',
+          });
+        }
         // Verificar prazo de acesso
         if (oficinaUser.tipoPrazo === 'determinado' && oficinaUser.prazoAcesso) {
           const today = new Date().toISOString().split('T')[0]; // YYYY-MM-DD
@@ -155,11 +250,6 @@ async function startServer() {
       }
 
       // 4. Busca na base de pilotos pelo código ANAC (acesso exclusivo ao Diário de Bordo)
-      const isCanacFormat = /^\d{6}$/.test(rawIdentifier.replace(/\s+/g, ''));
-      const pilotoUser = isCanacFormat
-        ? await getUsuarioPilotoByCanac(rawIdentifier)
-        : (cleanEmail.includes('@') ? await getUsuarioPilotoByEmail(cleanEmail) : null);
-
       if (pilotoUser && pilotoUser.senha === password) {
         if (pilotoUser.tipoPrazo === 'determinado' && pilotoUser.prazoAcesso) {
           const today = new Date().toISOString().split('T')[0];
@@ -767,9 +857,23 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distPath = path.join(process.cwd(), 'dist');
+    const indexPath = path.join(distPath, 'index.html');
     app.use(express.static(distPath));
     app.get('*', (req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
+      if (req.path.startsWith('/piloto') && fs.existsSync(indexPath)) {
+        const html = fs
+          .readFileSync(indexPath, 'utf-8')
+          .replace(/href="\/manifest\.webmanifest"/g, 'href="/piloto-manifest.webmanifest"')
+          .replace(/<title>.*?<\/title>/, '<title>LOGGY Piloto - Diário e Documentos</title>')
+          .replace(
+            /<meta name="apple-mobile-web-app-title" content="[^"]*"\s*\/?>/,
+            '<meta name="apple-mobile-web-app-title" content="LOGGY Piloto" />'
+          );
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        res.send(html);
+        return;
+      }
+      res.sendFile(indexPath);
     });
   }
 

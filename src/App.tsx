@@ -12,6 +12,7 @@ import PilotMobileView from './components/PilotMobileView';
 import { PilotosModal } from './components/PilotosModal';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
+import { useOnlineStatus } from './hooks/useOnlineStatus';
 import {
   getClientesCache,
   saveClientesCache,
@@ -22,6 +23,10 @@ import {
   getPendingVoos,
   syncPendingVoos,
   applyPendingVoosToAeronavesList,
+  saveOfflineAuthRecord,
+  syncClientPilotsForOfflineLogin,
+  attemptOfflineLogin,
+  hasOfflineAuthRecords,
   OFFLINE_EVENTS,
   PendingVoo,
 } from './utils/offlineStore';
@@ -37,6 +42,7 @@ import {
   User,
   Compass,
   Smartphone,
+  WifiOff,
 } from 'lucide-react';
 
 export default function App() {
@@ -56,10 +62,18 @@ export default function App() {
     const saved = localStorage.getItem('aeromanut_currentUser');
     return saved ? JSON.parse(saved) : null;
   });
-  const [pilotoUser, setPilotoUser] = useState<{ id: string; nome: string; email: string; canac?: string } | null>(() => {
+  const [pilotoUser, setPilotoUser] = useState<{
+    id: string;
+    nome: string;
+    email: string;
+    canac?: string;
+    tipoPrazo?: 'indeterminado' | 'determinado';
+    prazoAcesso?: string;
+  } | null>(() => {
     const saved = localStorage.getItem('aeromanut_pilotoUser');
     return saved ? JSON.parse(saved) : null;
   });
+  const { isOnline } = useOnlineStatus();
   const [showClientPilotosModal, setShowClientPilotosModal] = useState(false);
   const [loginEmail, setLoginEmail] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
@@ -91,55 +105,7 @@ export default function App() {
     }
   }, [userRole, currentUser]);
 
-  const handleLogin = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!loginEmail.trim() || !loginPassword.trim()) {
-      setLoginError('Por favor, digite seu e-mail ou código ANAC e senha.');
-      return;
-    }
-    setIsLoggingIn(true);
-    setLoginError(null);
 
-    try {
-      const res = await fetch('/api/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          email: loginEmail,
-          password: loginPassword,
-          onlyPilot: isPilotAppMode,
-        })
-      });
-      const data = await res.json();
-      if (res.ok && data.success) {
-        setUserRole(data.role);
-        setCurrentUser(data.user);
-        localStorage.setItem('aeromanut_userRole', data.role);
-        localStorage.setItem('aeromanut_currentUser', JSON.stringify(data.user));
-
-        if (data.role === 'piloto' && data.pilotoUser) {
-          setPilotoUser(data.pilotoUser);
-          localStorage.setItem('aeromanut_pilotoUser', JSON.stringify(data.pilotoUser));
-        } else {
-          setPilotoUser(null);
-          localStorage.removeItem('aeromanut_pilotoUser');
-        }
-        
-        if (data.role === 'cliente' || data.role === 'oficina' || data.role === 'piloto') {
-          setSelectedCliente(data.user);
-        } else {
-          setSelectedCliente(null);
-        }
-        setSelectedAeronave(null);
-      } else {
-        setLoginError(data.error || 'E-mail ou senha incorretos.');
-      }
-    } catch (err) {
-      setLoginError('Falha ao conectar com o servidor. Verifique a rede.');
-    } finally {
-      setIsLoggingIn(false);
-    }
-  };
 
   const handleLogout = () => {
     setUserRole(null);
@@ -232,6 +198,9 @@ export default function App() {
       try {
         const uObj = JSON.parse(cachedUserRaw);
         targetList = aeroList.filter((a) => a.clienteId === uObj.id);
+        if ((cachedRole === 'piloto' || cachedRole === 'cliente') && uObj?.id) {
+          void syncClientPilotsForOfflineLogin(uObj);
+        }
       } catch {
         // ignore
       }
@@ -281,14 +250,15 @@ export default function App() {
     setIsRefreshing(true);
 
     const loadFromCacheFallback = async (reason?: string) => {
-      const [cachedClientes, cachedAeronaves, pending] = await Promise.all([
+      const [cachedClientes, cachedAeronaves, pending, hasOfflineAuth] = await Promise.all([
         getClientesCache(),
         getAeronavesCache(),
         getPendingVoos(),
+        hasOfflineAuthRecords(isPilotAppMode),
       ]);
       setPendingVoos(pending);
       const hasSession = Boolean(localStorage.getItem('aeromanut_userRole'));
-      if (cachedClientes.length > 0 || cachedAeronaves.length > 0 || hasSession) {
+      if (cachedClientes.length > 0 || cachedAeronaves.length > 0 || hasSession || hasOfflineAuth) {
         if (cachedClientes.length > 0) setClientes(cachedClientes);
         if (cachedAeronaves.length > 0) setAeronaves(cachedAeronaves);
         setDbStatus({ connected: true, error: null });
@@ -404,6 +374,122 @@ export default function App() {
       window.removeEventListener(OFFLINE_EVENTS.SYNC_COMPLETE, onSyncComplete);
     };
   }, [fetchBasics, refreshPendingVoos]);
+
+  const applyLoginSuccess = useCallback(
+    (data: {
+      role: 'admin' | 'cliente' | 'oficina' | 'piloto';
+      user: any;
+      pilotoUser?: {
+        id: string;
+        nome: string;
+        email: string;
+        canac?: string;
+        tipoPrazo?: 'indeterminado' | 'determinado';
+        prazoAcesso?: string;
+      };
+    }) => {
+      setUserRole(data.role);
+      setCurrentUser(data.user);
+      localStorage.setItem('aeromanut_userRole', data.role);
+      localStorage.setItem('aeromanut_currentUser', JSON.stringify(data.user));
+
+      if (data.role === 'piloto' && data.pilotoUser) {
+        setPilotoUser(data.pilotoUser);
+        localStorage.setItem('aeromanut_pilotoUser', JSON.stringify(data.pilotoUser));
+      } else {
+        setPilotoUser(null);
+        localStorage.removeItem('aeromanut_pilotoUser');
+      }
+
+      if (data.role === 'cliente' || data.role === 'oficina' || data.role === 'piloto') {
+        setSelectedCliente(data.user);
+      } else {
+        setSelectedCliente(null);
+      }
+      setSelectedAeronave(null);
+      void fetchBasics();
+    },
+    [fetchBasics]
+  );
+
+  const handleLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!loginEmail.trim() || !loginPassword.trim()) {
+      setLoginError('Por favor, digite seu e-mail ou código ANAC e senha.');
+      return;
+    }
+    setIsLoggingIn(true);
+    setLoginError(null);
+
+    const runOfflineLogin = async () => {
+      const offlineRes = await attemptOfflineLogin(loginEmail, loginPassword, isPilotAppMode);
+      if (offlineRes.success === true) {
+        applyLoginSuccess(offlineRes);
+      } else {
+        setLoginError('error' in offlineRes ? offlineRes.error : 'Falha na autenticação offline.');
+      }
+    };
+
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      try {
+        await runOfflineLogin();
+      } finally {
+        setIsLoggingIn(false);
+      }
+      return;
+    }
+
+    try {
+      const res = await fetch('/api/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: loginEmail,
+          password: loginPassword,
+          onlyPilot: isPilotAppMode,
+        }),
+      });
+
+      const contentType = (res.headers.get('content-type') || '').toLowerCase();
+      if (!contentType.includes('application/json') || res.status >= 500) {
+        await runOfflineLogin();
+        return;
+      }
+
+      const data = await res.json();
+      if (res.ok && data.success) {
+        if (data.role === 'piloto' && data.pilotoUser) {
+          await saveOfflineAuthRecord({
+            key: `piloto:${data.pilotoUser.id || loginEmail.trim().toLowerCase()}`,
+            role: 'piloto',
+            clienteId: data.user?.id,
+            identifiers: [loginEmail, data.pilotoUser.canac, data.pilotoUser.email],
+            password: loginPassword,
+            user: data.user,
+            pilotoUser: data.pilotoUser,
+            tipoPrazo: data.pilotoUser.tipoPrazo,
+            prazoAcesso: data.pilotoUser.prazoAcesso,
+          });
+        } else {
+          await saveOfflineAuthRecord({
+            key: `${data.role}:${data.user?.id || loginEmail.trim().toLowerCase()}`,
+            role: data.role,
+            clienteId: data.role === 'cliente' || data.role === 'oficina' ? data.user?.id : undefined,
+            identifiers: [loginEmail, data.user?.email],
+            password: loginPassword,
+            user: data.user,
+          });
+        }
+        applyLoginSuccess(data);
+      } else {
+        setLoginError(data.error || 'E-mail ou senha incorretos.');
+      }
+    } catch {
+      await runOfflineLogin();
+    } finally {
+      setIsLoggingIn(false);
+    }
+  };
 
   // Recarrega informações de uma aeronave específica da lista
   const handleRefreshAeronave = async () => {
@@ -566,6 +652,14 @@ export default function App() {
                   ? 'Entre com seu Código ANAC (6 dígitos) e senha para lançar voos e consultar documentos obrigatórios offline.'
                   : 'Insira suas credenciais para gerenciar a frota'}
               </p>
+              {!isOnline && (
+                <div className="mt-3 bg-amber-950/40 border border-amber-700/40 rounded-xl px-3 py-2 text-[11px] text-amber-200 flex items-center gap-2">
+                  <WifiOff className="w-3.5 h-3.5 text-amber-400 flex-shrink-0" />
+                  <span>
+                    Modo Offline ativo — entre com um usuário que já acessou neste aparelho com internet.
+                  </span>
+                </div>
+              )}
             </div>
 
             <form onSubmit={handleLogin} className="space-y-4">

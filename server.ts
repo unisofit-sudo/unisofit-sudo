@@ -162,9 +162,10 @@ async function startServer() {
       const clientes = await getClientes();
 
       // Se modo exclusivo Piloto, verifica piloto primeiro (caso e-mail coincida)
-      const isCanacFormat = /^\d{6}$/.test(rawIdentifier.replace(/\s+/g, ''));
+      const normalizedCanac = rawIdentifier.replace(/\s+/g, '');
+      const isCanacFormat = /^\d{6}$/.test(normalizedCanac);
       const pilotoUser = isCanacFormat
-        ? await getUsuarioPilotoByCanac(rawIdentifier)
+        ? await getUsuarioPilotoByCanac(normalizedCanac)
         : (cleanEmail.includes('@') ? await getUsuarioPilotoByEmail(cleanEmail) : null);
 
       if (restrictToPilot && pilotoUser && pilotoUser.senha === password) {
@@ -191,7 +192,9 @@ async function startServer() {
             id: pilotoUser.id,
             nome: pilotoUser.nome,
             email: pilotoUser.email || '',
-            canac: pilotoUser.canac || ''
+            canac: pilotoUser.canac || '',
+            tipoPrazo: pilotoUser.tipoPrazo,
+            prazoAcesso: pilotoUser.prazoAcesso || '',
           }
         });
       }
@@ -274,7 +277,9 @@ async function startServer() {
             id: pilotoUser.id,
             nome: pilotoUser.nome,
             email: pilotoUser.email || '',
-            canac: pilotoUser.canac || ''
+            canac: pilotoUser.canac || '',
+            tipoPrazo: pilotoUser.tipoPrazo,
+            prazoAcesso: pilotoUser.prazoAcesso || '',
           }
         });
       }

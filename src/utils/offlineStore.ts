@@ -358,6 +358,7 @@ export async function downloadAndCacheOfflineFile(
 
 export interface ResolvedAnexoPreview {
   objectUrl: string;
+  blob: Blob;
   revoke: () => void;
   cachedOffline: boolean;
   sizeBytes?: number;
@@ -378,6 +379,7 @@ export async function resolveAnexoObjectUrl(
     const objectUrl = URL.createObjectURL(cached.blob);
     return {
       objectUrl,
+      blob: cached.blob,
       revoke: () => URL.revokeObjectURL(objectUrl),
       cachedOffline: true,
       sizeBytes: cached.size,
@@ -390,6 +392,7 @@ export async function resolveAnexoObjectUrl(
     const objectUrl = URL.createObjectURL(blob);
     return {
       objectUrl,
+      blob,
       revoke: () => URL.revokeObjectURL(objectUrl),
       cachedOffline: true,
       sizeBytes: blob.size,
@@ -407,6 +410,7 @@ export async function resolveAnexoObjectUrl(
   const objectUrl = URL.createObjectURL(downloaded.blob);
   return {
     objectUrl,
+    blob: downloaded.blob,
     revoke: () => URL.revokeObjectURL(objectUrl),
     cachedOffline: true,
     sizeBytes: downloaded.size,

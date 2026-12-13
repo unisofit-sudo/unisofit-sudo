@@ -47,8 +47,10 @@ import {
   Eye,
   ClipboardCheck,
   CloudUpload,
-  BookOpen
+  BookOpen,
+  ExternalLink
 } from 'lucide-react';
+import InlinePdfViewer from './InlinePdfViewer';
 
 const MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024; // 50MB
 
@@ -223,12 +225,14 @@ export default function AeronaveDetail({
   const [cadDeleteConfirmId, setCadDeleteConfirmId] = useState<string | null>(null);
   const [pdfPreview, setPdfPreview] = useState<AnexoComponente | null>(null);
   const [pdfPreviewUrl, setPdfPreviewUrl] = useState<string | null>(null);
+  const [pdfPreviewBlob, setPdfPreviewBlob] = useState<Blob | null>(null);
   const [pdfPreviewLoading, setPdfPreviewLoading] = useState(false);
   const [pdfPreviewError, setPdfPreviewError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!pdfPreview) {
       setPdfPreviewUrl(null);
+      setPdfPreviewBlob(null);
       setPdfPreviewError(null);
       setPdfPreviewLoading(false);
       return;
@@ -239,6 +243,7 @@ export default function AeronaveDetail({
     setPdfPreviewLoading(true);
     setPdfPreviewError(null);
     setPdfPreviewUrl(null);
+    setPdfPreviewBlob(null);
 
     void resolveAnexoObjectUrl(pdfPreview, aeronave.id)
       .then((res) => {
@@ -248,6 +253,7 @@ export default function AeronaveDetail({
         }
         revokeFn = res.revoke;
         setPdfPreviewUrl(res.objectUrl);
+        setPdfPreviewBlob(res.blob);
       })
       .catch((err: any) => {
         if (!cancelled) {
@@ -5649,6 +5655,17 @@ export default function AeronaveDetail({
                 <span className="text-sm font-semibold text-white truncate">{pdfPreview.nome}</span>
               </div>
               <div className="flex items-center gap-2 flex-shrink-0">
+                {pdfPreviewUrl && (
+                  <a
+                    href={pdfPreviewUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-sky-300 bg-sky-500/10 hover:bg-sky-500/20 border border-sky-500/25 rounded-lg transition-colors"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    Tela Cheia
+                  </a>
+                )}
                 {(pdfPreviewUrl || pdfPreview.dados) && (
                   <a
                     href={pdfPreviewUrl || getAnexoDownloadUrl(pdfPreview)}
@@ -5669,7 +5686,7 @@ export default function AeronaveDetail({
                 </button>
               </div>
             </div>
-            <div className="p-3 bg-slate-950 flex items-center justify-center min-h-[300px]">
+            <div className="p-2 sm:p-3 bg-slate-950 flex items-center justify-center h-[75vh]">
               {pdfPreviewLoading ? (
                 <div className="text-xs text-slate-400 py-12 font-mono">
                   Carregando documento...
@@ -5683,13 +5700,13 @@ export default function AeronaveDetail({
                 <img
                   src={pdfPreviewUrl}
                   alt={pdfPreview.nome}
-                  className="max-h-[75vh] max-w-full rounded-xl object-contain"
+                  className="max-h-full max-w-full rounded-xl object-contain"
                 />
-              ) : pdfPreviewUrl ? (
-                <iframe
-                  src={pdfPreviewUrl}
-                  title={pdfPreview.nome}
-                  className="w-full h-[75vh] rounded-xl bg-white"
+              ) : pdfPreviewBlob || pdfPreviewUrl ? (
+                <InlinePdfViewer
+                  blob={pdfPreviewBlob}
+                  url={pdfPreviewUrl}
+                  fileName={pdfPreview.nome}
                 />
               ) : null}
             </div>

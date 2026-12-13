@@ -43,6 +43,7 @@ import {
   isImageAnexo,
 } from '../utils/porteObrigatorio';
 import { useOnlineStatus } from '../hooks/useOnlineStatus';
+import InlinePdfViewer from './InlinePdfViewer';
 import {
   AlertTriangle,
   BookOpen,
@@ -121,6 +122,7 @@ export default function PilotMobileView({
   // Preview de PDF / Imagem offline-first
   const [pdfPreview, setPdfPreview] = useState<AnexoComponente | null>(null);
   const [pdfPreviewUrl, setPdfPreviewUrl] = useState<string | null>(null);
+  const [pdfPreviewBlob, setPdfPreviewBlob] = useState<Blob | null>(null);
   const [pdfPreviewLoading, setPdfPreviewLoading] = useState(false);
   const [pdfPreviewError, setPdfPreviewError] = useState<string | null>(null);
 
@@ -302,6 +304,7 @@ export default function PilotMobileView({
   useEffect(() => {
     if (!pdfPreview) {
       setPdfPreviewUrl(null);
+      setPdfPreviewBlob(null);
       setPdfPreviewError(null);
       setPdfPreviewLoading(false);
       return;
@@ -312,6 +315,7 @@ export default function PilotMobileView({
     setPdfPreviewLoading(true);
     setPdfPreviewError(null);
     setPdfPreviewUrl(null);
+    setPdfPreviewBlob(null);
 
     void resolveAnexoObjectUrl(pdfPreview, aeronave.id)
       .then((res) => {
@@ -321,6 +325,7 @@ export default function PilotMobileView({
         }
         revokeFn = res.revoke;
         setPdfPreviewUrl(res.objectUrl);
+        setPdfPreviewBlob(res.blob);
         void refreshCachedFilesInfo();
       })
       .catch((err: any) => {
@@ -946,7 +951,16 @@ export default function PilotMobileView({
                           return (
                             <div
                               key={`mob-comp-file-${comp.id}-${idx}`}
-                              className="bg-slate-950/80 border border-slate-800 rounded-xl p-3 space-y-2"
+                              onClick={() => setPdfPreview(item.anexo)}
+                              role="button"
+                              tabIndex={0}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' || e.key === ' ') {
+                                  e.preventDefault();
+                                  setPdfPreview(item.anexo);
+                                }
+                              }}
+                              className="bg-slate-950/80 hover:bg-slate-900 border border-slate-800 hover:border-sky-500/40 rounded-xl p-3 space-y-2 cursor-pointer transition-colors"
                             >
                               <div className="flex items-start justify-between gap-2">
                                 <div className="min-w-0">
@@ -974,16 +988,22 @@ export default function PilotMobileView({
                               <div className="flex items-center gap-2">
                                 <button
                                   type="button"
-                                  onClick={() => setPdfPreview(item.anexo)}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setPdfPreview(item.anexo);
+                                  }}
                                   className="flex-1 py-2 px-3 rounded-xl bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/35 text-xs font-bold text-sky-300 flex items-center justify-center gap-1.5 cursor-pointer"
                                 >
                                   <Eye className="w-3.5 h-3.5" />
-                                  Abrir Documento
+                                  Visualizar Documento
                                 </button>
                                 {!cached && (
                                   <button
                                     type="button"
-                                    onClick={() => void handleCacheSingleFile(item.anexo)}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void handleCacheSingleFile(item.anexo);
+                                    }}
                                     disabled={isDownloadingThis || !isOnline}
                                     className="py-2 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-slate-200 disabled:opacity-40 cursor-pointer"
                                   >
@@ -1064,7 +1084,16 @@ export default function PilotMobileView({
                           return (
                             <div
                               key={`mob-insp-file-${insp.id}-${idx}`}
-                              className="bg-slate-950/80 border border-slate-800 rounded-xl p-3 space-y-2"
+                              onClick={() => setPdfPreview(item.anexo)}
+                              role="button"
+                              tabIndex={0}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' || e.key === ' ') {
+                                  e.preventDefault();
+                                  setPdfPreview(item.anexo);
+                                }
+                              }}
+                              className="bg-slate-950/80 hover:bg-slate-900 border border-slate-800 hover:border-sky-500/40 rounded-xl p-3 space-y-2 cursor-pointer transition-colors"
                             >
                               <div className="min-w-0">
                                 <p className="text-xs font-semibold text-slate-100 break-words">
@@ -1090,16 +1119,22 @@ export default function PilotMobileView({
                               <div className="flex items-center gap-2">
                                 <button
                                   type="button"
-                                  onClick={() => setPdfPreview(item.anexo)}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setPdfPreview(item.anexo);
+                                  }}
                                   className="flex-1 py-2 px-3 rounded-xl bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/35 text-xs font-bold text-sky-300 flex items-center justify-center gap-1.5 cursor-pointer"
                                 >
                                   <Eye className="w-3.5 h-3.5" />
-                                  Abrir Documento
+                                  Visualizar Documento
                                 </button>
                                 {!cached && (
                                   <button
                                     type="button"
-                                    onClick={() => void handleCacheSingleFile(item.anexo)}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void handleCacheSingleFile(item.anexo);
+                                    }}
                                     disabled={isDownloadingThis || !isOnline}
                                     className="py-2 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-slate-200 disabled:opacity-40 cursor-pointer"
                                   >
@@ -1581,7 +1616,7 @@ export default function PilotMobileView({
           </div>
 
           <div
-            className="flex-1 bg-slate-950 p-2 sm:p-4 flex items-center justify-center overflow-auto"
+            className="flex-1 bg-slate-950 p-1 sm:p-3 flex items-center justify-center overflow-hidden"
             onClick={(e) => e.stopPropagation()}
           >
             {pdfPreviewLoading ? (
@@ -1606,11 +1641,11 @@ export default function PilotMobileView({
                 alt={pdfPreview.nome}
                 className="max-h-full max-w-full rounded-xl object-contain"
               />
-            ) : pdfPreviewUrl ? (
-              <iframe
-                src={pdfPreviewUrl}
-                title={pdfPreview.nome}
-                className="w-full h-full rounded-xl bg-white"
+            ) : pdfPreviewBlob || pdfPreviewUrl ? (
+              <InlinePdfViewer
+                blob={pdfPreviewBlob}
+                url={pdfPreviewUrl}
+                fileName={pdfPreview.nome}
               />
             ) : null}
           </div>

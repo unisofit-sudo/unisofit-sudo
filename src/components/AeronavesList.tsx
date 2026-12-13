@@ -35,6 +35,7 @@ export default function AeronavesList({
   const [matricula, setMatricula] = useState('');
   const [modelo, setModelo] = useState('');
   const [fabricante, setFabricante] = useState('');
+  const [numeroSerie, setNumeroSerie] = useState('');
   const [ano, setAno] = useState(new Date().getFullYear());
   const [horasTotais, setHorasTotais] = useState(0);
   const [horasMotor, setHorasMotor] = useState(0);
@@ -54,6 +55,7 @@ export default function AeronavesList({
         matricula: matricula.toUpperCase().trim(),
         modelo,
         fabricante,
+        numeroSerie: numeroSerie.trim() || undefined,
         ano: Number(ano),
         horasTotais: Number(horasTotais),
         horasMotor: Number(horasMotor),
@@ -65,6 +67,7 @@ export default function AeronavesList({
         matricula: matricula.toUpperCase().trim(),
         modelo,
         fabricante,
+        numeroSerie: numeroSerie.trim() || undefined,
         ano: Number(ano),
         horasTotais: Number(horasTotais),
         horasMotor: Number(horasMotor),
@@ -78,6 +81,7 @@ export default function AeronavesList({
     setMatricula('');
     setModelo('');
     setFabricante('');
+    setNumeroSerie('');
     setAno(new Date().getFullYear());
     setHorasTotais(0);
     setHorasMotor(0);
@@ -90,6 +94,7 @@ export default function AeronavesList({
     setMatricula(a.matricula);
     setModelo(a.modelo);
     setFabricante(a.fabricante);
+    setNumeroSerie(a.numeroSerie || '');
     setAno(a.ano);
     setHorasTotais(a.horasTotais);
     setHorasMotor(a.horasMotor || 0);
@@ -109,6 +114,7 @@ export default function AeronavesList({
     setMatricula('');
     setModelo('');
     setFabricante('');
+    setNumeroSerie('');
     setAno(new Date().getFullYear());
     setHorasTotais(0);
     setHorasMotor(0);
@@ -141,7 +147,7 @@ export default function AeronavesList({
               {readOnlyPilot ? 'Selecione a Aeronave' : 'Aeronaves'}
             </h2>
             <p className="text-xs text-sky-400 font-semibold">
-              {readOnlyPilot ? `Diário de Bordo • ${selectedCliente.nome}` : `Cliente: ${selectedCliente.nome}`}
+              {readOnlyPilot ? `Aeronaves · ${selectedCliente.nome}` : `Cliente: ${selectedCliente.nome}`}
             </p>
           </div>
         </div>
@@ -188,7 +194,10 @@ export default function AeronavesList({
                         {a.modelo}
                       </span>
                     </div>
-                    <p className="text-[11px] text-slate-400 mt-1">{a.fabricante} • Ano {a.ano}</p>
+                    <p className="text-[11px] text-slate-400 mt-1">
+                      {a.fabricante} · Ano {a.ano}
+                      {a.numeroSerie ? ` · S/N ${a.numeroSerie}` : ''}
+                    </p>
                     
                     {/* Horas */}
                     <div className="flex flex-wrap gap-2 mt-2">
@@ -229,7 +238,7 @@ export default function AeronavesList({
                   )}
                   
                   <div className="flex items-center text-xs text-sky-450 font-bold gap-0.5 hover:translate-x-1 transition-transform">
-                    <span>{readOnlyPilot ? 'Abrir Diário de Bordo' : 'Acessar Painel'}</span>
+                    <span>{readOnlyPilot ? 'Acessar Aeronave' : 'Acessar Painel'}</span>
                     <ChevronRight className="w-4 h-4" />
                   </div>
                 </div>
@@ -256,16 +265,28 @@ export default function AeronavesList({
             </div>
             
             <form onSubmit={handleSubmit} className="p-5 space-y-4">
-              <div>
-                <label className="block text-xs font-medium text-slate-400 mb-1">Prefixo / Matrícula (Ex: PT-XYZ) *</label>
-                <input
-                  type="text"
-                  required
-                  value={matricula}
-                  onChange={(e) => setMatricula(e.target.value)}
-                  placeholder="EX: PT-XYZ"
-                  className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2.5 text-xs focus:outline-none focus:border-sky-500 text-slate-100 uppercase font-bold tracking-wider"
-                />
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-medium text-slate-400 mb-1">Prefixo / Matrícula (Ex: PT-XYZ) *</label>
+                  <input
+                    type="text"
+                    required
+                    value={matricula}
+                    onChange={(e) => setMatricula(e.target.value)}
+                    placeholder="EX: PT-XYZ"
+                    className="w-full min-h-[44px] bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2.5 text-xs focus:outline-none focus:border-sky-500 text-slate-100 uppercase font-bold tracking-wider"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-400 mb-1">Número de Série (S/N)</label>
+                  <input
+                    type="text"
+                    value={numeroSerie}
+                    onChange={(e) => setNumeroSerie(e.target.value)}
+                    placeholder="Opcional (Termo ANAC)"
+                    className="w-full min-h-[44px] bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2.5 text-xs focus:outline-none focus:border-sky-500 text-slate-100 font-mono uppercase placeholder-slate-600"
+                  />
+                </div>
               </div>
 
               <div className="grid grid-cols-2 gap-4">

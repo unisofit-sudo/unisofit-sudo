@@ -1,7 +1,7 @@
 import { Pool } from 'pg';
 import fs from 'fs';
 import path from 'path';
-import { Cliente, Aeronave, HistoricoVoo, ComponenteControlado, InspecaoPeriodica, RevisaoLaudo, UsuarioOficina, UsuarioPiloto, Caderneta, AnexoComponente, HistoricoCumprimento } from '../types';
+import { Cliente, Aeronave, HistoricoVoo, VooAuditoriaEntry, ComponenteControlado, InspecaoPeriodica, RevisaoLaudo, UsuarioOficina, UsuarioPiloto, Caderneta, AnexoComponente, HistoricoCumprimento } from '../types';
 
 let pool: Pool | null = null;
 let dbConnectionError: string | null = null;
@@ -289,10 +289,12 @@ export async function initDb() {
         -- Garante evolução para aeronaves
         ALTER TABLE aeronaves ADD COLUMN IF NOT EXISTS horas_motor DOUBLE PRECISION DEFAULT 0;
         ALTER TABLE aeronaves ADD COLUMN IF NOT EXISTS horas_helice DOUBLE PRECISION DEFAULT 0;
+        ALTER TABLE aeronaves ADD COLUMN IF NOT EXISTS numero_serie VARCHAR(100);
         
         CREATE TABLE IF NOT EXISTS historico_voos (
           id VARCHAR(100) PRIMARY KEY,
           aeronave_id VARCHAR(100) NOT NULL,
+          numero_sequencial INTEGER,
           data VARCHAR(20) NOT NULL,
           de VARCHAR(4),
           para VARCHAR(4),
@@ -303,13 +305,38 @@ export async function initDb() {
           pax INTEGER DEFAULT 0,
           pc INTEGER DEFAULT 0,
           canac VARCHAR(6),
+          funcao_piloto VARCHAR(20) DEFAULT 'P1',
           horas_voo DOUBLE PRECISION NOT NULL,
+          horas_diurno DOUBLE PRECISION DEFAULT 0,
+          horas_noturno DOUBLE PRECISION DEFAULT 0,
+          horas_ifr DOUBLE PRECISION DEFAULT 0,
+          combustivel_total VARCHAR(100),
+          carga_total VARCHAR(100),
+          natureza_voo VARCHAR(50) DEFAULT 'privado',
+          segundo_tripulante_nome VARCHAR(255),
+          segundo_tripulante_canac VARCHAR(6),
+          segundo_tripulante_funcao VARCHAR(20),
           piloto VARCHAR(255),
           descricao TEXT,
+          discrepancia_status VARCHAR(50) DEFAULT 'sem_discrepancias',
+          discrepancia_texto TEXT,
+          discrepancia_detectada_por VARCHAR(255),
+          acao_corretiva_texto TEXT,
+          acao_corretiva_executante VARCHAR(255),
+          acao_corretiva_data VARCHAR(20),
+          assinatura_piloto_nome VARCHAR(255),
+          assinatura_piloto_canac VARCHAR(6),
+          assinatura_piloto_em VARCHAR(64),
+          assinatura_operador_nome VARCHAR(255),
+          assinatura_operador_perfil VARCHAR(50),
+          assinatura_operador_em VARCHAR(64),
+          retificado BOOLEAN DEFAULT FALSE,
+          auditoria TEXT,
           created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
           CONSTRAINT fk_aeronave_voo FOREIGN KEY (aeronave_id) REFERENCES aeronaves(id) ON DELETE CASCADE
         );
 
+        ALTER TABLE historico_voos ADD COLUMN IF NOT EXISTS numero_sequencial INTEGER;
         ALTER TABLE historico_voos ADD COLUMN IF NOT EXISTS de VARCHAR(4);
         ALTER TABLE historico_voos ADD COLUMN IF NOT EXISTS para VARCHAR(4);
         ALTER TABLE historico_voos ADD COLUMN IF NOT EXISTS partida VARCHAR(5);
@@ -319,6 +346,49 @@ export async function initDb() {
         ALTER TABLE historico_voos ADD COLUMN IF NOT EXISTS pax INTEGER DEFAULT 0;
         ALTER TABLE historico_voos ADD COLUMN IF NOT EXISTS pc INTEGER DEFAULT 0;
         ALTER TABLE historico_voos ADD COLUMN IF NOT EXISTS canac VARCHAR(6);
+        ALTER TABLE historico_voos ADD COLUMN IF NOT EXISTS funcao_piloto VARCHAR(20) DEFAULT 'P1';
+        ALTER TABLE historico_voos ADD COLUMN IF NOT EXISTS horas_diurno DOUBLE PRECISION DEFAULT 0;
+        ALTER TABLE historico_voos ADD COLUMN IF NOT EXISTS horas_noturno DOUBLE PRECISION DEFAULT 0;
+        ALTER TABLE historico_voos ADD COLUMN IF NOT EXISTS horas_ifr DOUBLE PRECISION DEFAULT 0;
+        ALTER TABLE historico_voos ADD COLUMN IF NOT EXISTS combustivel_total VARCHAR(100);
+        ALTER TABLE historico_voos ADD COLUMN IF NOT EXISTS carga_total VARCHAR(100);
+        ALTER TABLE historico_voos ADD COLUMN IF NOT EXISTS natureza_voo VARCHAR(50) DEFAULT 'privado';
+        ALTER TABLE historico_voos ADD COLUMN IF NOT EXISTS segundo_tripulante_nome VARCHAR(255);
+        ALTER TABLE historico_voos ADD COLUMN IF NOT EXISTS segundo_tripulante_canac VARCHAR(6);
+        ALTER TABLE historico_voos ADD COLUMN IF NOT EXISTS segundo_tripulante_funcao VARCHAR(20);
+        ALTER TABLE historico_voos ADD COLUMN IF NOT EXISTS discrepancia_status VARCHAR(50) DEFAULT 'sem_discrepancias';
+        ALTER TABLE historico_voos ADD COLUMN IF NOT EXISTS discrepancia_texto TEXT;
+        ALTER TABLE historico_voos ADD COLUMN IF NOT EXISTS discrepancia_detectada_por VARCHAR(255);
+        ALTER TABLE historico_voos ADD COLUMN IF NOT EXISTS acao_corretiva_texto TEXT;
+        ALTER TABLE historico_voos ADD COLUMN IF NOT EXISTS acao_corretiva_executante VARCHAR(255);
+        ALTER TABLE historico_voos ADD COLUMN IF NOT EXISTS acao_corretiva_data VARCHAR(20);
+        ALTER TABLE historico_voos ADD COLUMN IF NOT EXISTS assinatura_piloto_nome VARCHAR(255);
+        ALTER TABLE historico_voos ADD COLUMN IF NOT EXISTS assinatura_piloto_canac VARCHAR(6);
+        ALTER TABLE historico_voos ADD COLUMN IF NOT EXISTS assinatura_piloto_em VARCHAR(64);
+        ALTER TABLE historico_voos ADD COLUMN IF NOT EXISTS assinatura_operador_nome VARCHAR(255);
+        ALTER TABLE historico_voos ADD COLUMN IF NOT EXISTS assinatura_operador_perfil VARCHAR(50);
+        ALTER TABLE historico_voos ADD COLUMN IF NOT EXISTS assinatura_operador_em VARCHAR(64);
+        ALTER TABLE historico_voos ADD COLUMN IF NOT EXISTS retificado BOOLEAN DEFAULT FALSE;
+        ALTER TABLE historico_voos ADD COLUMN IF NOT EXISTS auditoria TEXT;
+
+        WITH max_seq AS (
+          SELECT aeronave_id, COALESCE(MAX(numero_sequencial), 0) AS base_seq
+          FROM historico_voos
+          GROUP BY aeronave_id
+        ),
+        ranked AS (
+          SELECT h.id, m.base_seq + ROW_NUMBER() OVER (
+            PARTITION BY h.aeronave_id
+            ORDER BY h.data ASC, COALESCE(h.partida, '00:00') ASC, h.created_at ASC, h.id ASC
+          ) AS new_seq
+          FROM historico_voos h
+          JOIN max_seq m ON m.aeronave_id = h.aeronave_id
+          WHERE h.numero_sequencial IS NULL
+        )
+        UPDATE historico_voos h
+        SET numero_sequencial = r.new_seq
+        FROM ranked r
+        WHERE h.id = r.id;
         
         CREATE TABLE IF NOT EXISTS componentes (
           id VARCHAR(100) PRIMARY KEY,
@@ -566,6 +636,7 @@ export async function getAeronaves(clienteId?: string): Promise<Aeronave[]> {
       modelo: row.modelo,
       fabricante: row.fabricante,
       ano: row.ano,
+      numeroSerie: row.numero_serie || undefined,
       horasTotais: Number(row.horas_totais),
       horasMotor: Number(row.horas_motor || 0),
       horasHelice: Number(row.horas_helice || 0),
@@ -590,6 +661,7 @@ export async function getAeronaveById(id: string): Promise<Aeronave | null> {
       modelo: row.modelo,
       fabricante: row.fabricante,
       ano: row.ano,
+      numeroSerie: row.numero_serie || undefined,
       horasTotais: Number(row.horas_totais),
       horasMotor: Number(row.horas_motor || 0),
       horasHelice: Number(row.horas_helice || 0),
@@ -605,10 +677,10 @@ export async function getAeronaveById(id: string): Promise<Aeronave | null> {
 export async function addAeronave(aeronave: Aeronave): Promise<Aeronave> {
   try {
     const p = checkPool();
-    const { id, matricula, modelo, fabricante, ano, horasTotais, horasMotor, horasHelice, clienteId } = aeronave;
+    const { id, matricula, modelo, fabricante, ano, numeroSerie, horasTotais, horasMotor, horasHelice, clienteId } = aeronave;
     await p.query(
-      'INSERT INTO aeronaves (id, matricula, modelo, fabricante, ano, horas_totais, horas_motor, horas_helice, cliente_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)',
-      [id, matricula, modelo, fabricante, ano, horasTotais, horasMotor || 0, horasHelice || 0, clienteId]
+      'INSERT INTO aeronaves (id, matricula, modelo, fabricante, ano, numero_serie, horas_totais, horas_motor, horas_helice, cliente_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)',
+      [id, matricula, modelo, fabricante, ano, numeroSerie || null, horasTotais, horasMotor || 0, horasHelice || 0, clienteId]
     );
     return aeronave;
   } catch (err: any) {
@@ -620,10 +692,10 @@ export async function addAeronave(aeronave: Aeronave): Promise<Aeronave> {
 export async function updateAeronave(aeronave: Aeronave): Promise<Aeronave> {
   try {
     const p = checkPool();
-    const { id, matricula, modelo, fabricante, ano, horasTotais, horasMotor, horasHelice, clienteId } = aeronave;
+    const { id, matricula, modelo, fabricante, ano, numeroSerie, horasTotais, horasMotor, horasHelice, clienteId } = aeronave;
     await p.query(
-      'UPDATE aeronaves SET matricula = $1, modelo = $2, fabricante = $3, ano = $4, horas_totais = $5, horas_motor = $6, horas_helice = $7, cliente_id = $8 WHERE id = $9',
-      [matricula, modelo, fabricante, ano, horasTotais, horasMotor || 0, horasHelice || 0, clienteId, id]
+      'UPDATE aeronaves SET matricula = $1, modelo = $2, fabricante = $3, ano = $4, numero_serie = $5, horas_totais = $6, horas_motor = $7, horas_helice = $8, cliente_id = $9 WHERE id = $10',
+      [matricula, modelo, fabricante, ano, numeroSerie || null, horasTotais, horasMotor || 0, horasHelice || 0, clienteId, id]
     );
     return aeronave;
   } catch (err: any) {
@@ -642,36 +714,82 @@ export async function deleteAeronave(id: string): Promise<void> {
   }
 }
 
-// HISTÓRICO DE VOOS
+function parseAuditoriaArray(raw: any): VooAuditoriaEntry[] {
+  if (!raw) return [];
+  try {
+    const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((e: any) => e && e.acao && e.timestamp);
+  } catch {
+    return [];
+  }
+}
+
+function mapHistoricoVooRow(row: any): HistoricoVoo {
+  const horasVoo = Number(row.horas_voo || 0);
+  const hasDiurno = row.horas_diurno !== null && row.horas_diurno !== undefined;
+  const hasNoturno = row.horas_noturno !== null && row.horas_noturno !== undefined;
+  return {
+    id: row.id,
+    aeronaveId: row.aeronave_id,
+    numeroSequencial:
+      row.numero_sequencial !== null && row.numero_sequencial !== undefined
+        ? Number(row.numero_sequencial)
+        : undefined,
+    data: row.data,
+    de: row.de || undefined,
+    para: row.para || undefined,
+    partida: row.partida || undefined,
+    decolagem: row.decolagem || undefined,
+    pouso: row.pouso || undefined,
+    corte: row.corte || undefined,
+    pax: row.pax !== null && row.pax !== undefined ? Number(row.pax) : undefined,
+    pc: row.pc !== null && row.pc !== undefined ? Number(row.pc) : undefined,
+    canac: row.canac || undefined,
+    funcaoPiloto: row.funcao_piloto || 'P1',
+    horasVoo,
+    horasDiurno: hasDiurno ? Number(row.horas_diurno) : horasVoo,
+    horasNoturno: hasNoturno ? Number(row.horas_noturno) : 0,
+    horasIfr: row.horas_ifr !== null && row.horas_ifr !== undefined ? Number(row.horas_ifr) : 0,
+    combustivelTotal: row.combustivel_total || undefined,
+    cargaTotal: row.carga_total || undefined,
+    naturezaVoo: (row.natureza_voo || 'privado') as HistoricoVoo['naturezaVoo'],
+    segundoTripulanteNome: row.segundo_tripulante_nome || undefined,
+    segundoTripulanteCanac: row.segundo_tripulante_canac || undefined,
+    segundoTripulanteFuncao: row.segundo_tripulante_funcao || undefined,
+    piloto: row.piloto || '',
+    descricao: row.descricao || '',
+    discrepanciaStatus: (row.discrepancia_status || 'sem_discrepancias') as HistoricoVoo['discrepanciaStatus'],
+    discrepanciaTexto: row.discrepancia_texto || undefined,
+    discrepanciaDetectadaPor: row.discrepancia_detectada_por || undefined,
+    acaoCorretivaTexto: row.acao_corretiva_texto || undefined,
+    acaoCorretivaExecutante: row.acao_corretiva_executante || undefined,
+    acaoCorretivaData: row.acao_corretiva_data || undefined,
+    assinaturaPilotoNome: row.assinatura_piloto_nome || undefined,
+    assinaturaPilotoCanac: row.assinatura_piloto_canac || undefined,
+    assinaturaPilotoEm: row.assinatura_piloto_em || undefined,
+    assinaturaOperadorNome: row.assinatura_operador_nome || undefined,
+    assinaturaOperadorPerfil: row.assinatura_operador_perfil || undefined,
+    assinaturaOperadorEm: row.assinatura_operador_em || undefined,
+    retificado: Boolean(row.retificado),
+    auditoria: parseAuditoriaArray(row.auditoria),
+    created_at: row.created_at,
+  };
+}
+
+// HISTÓRICO DE VOOS (DIÁRIO DE BORDO RBAC 91)
 export async function getHistoricoVoos(aeronaveId?: string): Promise<HistoricoVoo[]> {
   try {
     const p = checkPool();
     let query = 'SELECT * FROM historico_voos';
-    const params = [];
+    const params: any[] = [];
     if (aeronaveId) {
       query += ' WHERE aeronave_id = $1';
       params.push(aeronaveId);
     }
-    query += ' ORDER BY data DESC, created_at DESC';
+    query += ' ORDER BY data DESC, numero_sequencial DESC NULLS LAST, created_at DESC';
     const res = await queryWithRetry(() => p.query(query, params));
-    return res.rows.map(row => ({
-      id: row.id,
-      aeronaveId: row.aeronave_id,
-      data: row.data,
-      de: row.de || undefined,
-      para: row.para || undefined,
-      partida: row.partida || undefined,
-      decolagem: row.decolagem || undefined,
-      pouso: row.pouso || undefined,
-      corte: row.corte || undefined,
-      pax: row.pax !== null && row.pax !== undefined ? Number(row.pax) : undefined,
-      pc: row.pc !== null && row.pc !== undefined ? Number(row.pc) : undefined,
-      canac: row.canac || undefined,
-      horasVoo: Number(row.horas_voo),
-      piloto: row.piloto,
-      descricao: row.descricao,
-      created_at: row.created_at
-    }));
+    return res.rows.map(mapHistoricoVooRow);
   } catch (err: any) {
     setDbConnectionError('Erro na consulta de histórico de voos: ' + err.message);
     throw err;
@@ -694,24 +812,102 @@ export async function addVoo(voo: HistoricoVoo): Promise<HistoricoVoo> {
       pax,
       pc,
       canac,
+      funcaoPiloto,
       horasVoo,
+      horasDiurno,
+      horasNoturno,
+      horasIfr,
+      combustivelTotal,
+      cargaTotal,
+      naturezaVoo,
+      segundoTripulanteNome,
+      segundoTripulanteCanac,
+      segundoTripulanteFuncao,
       piloto,
-      descricao
+      descricao,
+      discrepanciaStatus,
+      discrepanciaTexto,
+      discrepanciaDetectadaPor,
+      assinaturaPilotoNome,
+      assinaturaPilotoCanac,
+      assinaturaPilotoEm,
     } = voo;
-    
+
     // Idempotência para sincronização offline: evita duplicar voo ou somar horas duas vezes
-    const existing = await p.query('SELECT id FROM historico_voos WHERE id = $1', [id]);
+    const existing = await p.query('SELECT * FROM historico_voos WHERE id = $1', [id]);
     if (existing.rows.length > 0) {
-      return voo;
+      return mapHistoricoVooRow(existing.rows[0]);
     }
 
-    // Inserir voo
-    await p.query(
-      `INSERT INTO historico_voos (id, aeronave_id, data, de, para, partida, decolagem, pouso, corte, pax, pc, canac, horas_voo, piloto, descricao)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
+    const seqRes = await p.query(
+      'SELECT COALESCE(MAX(numero_sequencial), 0) + 1 AS next_seq FROM historico_voos WHERE aeronave_id = $1',
+      [aeronaveId]
+    );
+    const numeroSequencial = Number(seqRes.rows[0]?.next_seq || 1);
+
+    const nowIso = new Date().toISOString();
+    const diurnoVal =
+      horasDiurno !== undefined && horasDiurno !== null
+        ? Number(horasDiurno)
+        : horasNoturno !== undefined && horasNoturno !== null
+        ? Math.max(0, Number((horasVoo - Number(horasNoturno)).toFixed(2)))
+        : horasVoo;
+    const noturnoVal =
+      horasNoturno !== undefined && horasNoturno !== null ? Number(horasNoturno) : 0;
+    const ifrVal = horasIfr !== undefined && horasIfr !== null ? Number(horasIfr) : 0;
+
+    const initialAudit: VooAuditoriaEntry[] = [
+      ...(Array.isArray(voo.auditoria) ? voo.auditoria : []),
+    ];
+    if (initialAudit.length === 0) {
+      initialAudit.push({
+        id: `aud_${Date.now()}_c`,
+        acao: 'criacao',
+        atorNome: piloto || 'Sistema',
+        atorPerfil: 'piloto',
+        atorDocumento: canac || undefined,
+        timestamp: assinaturaPilotoEm || nowIso,
+      });
+      if (assinaturaPilotoEm) {
+        initialAudit.push({
+          id: `aud_${Date.now()}_p`,
+          acao: 'assinatura_piloto',
+          atorNome: assinaturaPilotoNome || piloto || 'Piloto em Comando',
+          atorPerfil: 'piloto',
+          atorDocumento: assinaturaPilotoCanac || canac || undefined,
+          timestamp: assinaturaPilotoEm,
+        });
+      }
+    }
+
+    const discStatus = discrepanciaStatus || 'sem_discrepancias';
+    const discDet =
+      discStatus === 'com_discrepancias'
+        ? discrepanciaDetectadaPor || `${piloto || 'PIC'}${canac ? ` (ANAC ${canac})` : ''}`
+        : null;
+
+    const inserted = await p.query(
+      `INSERT INTO historico_voos (
+        id, aeronave_id, numero_sequencial, data, de, para, partida, decolagem, pouso, corte,
+        pax, pc, canac, funcao_piloto, horas_voo, horas_diurno, horas_noturno, horas_ifr,
+        combustivel_total, carga_total, natureza_voo,
+        segundo_tripulante_nome, segundo_tripulante_canac, segundo_tripulante_funcao,
+        piloto, descricao, discrepancia_status, discrepancia_texto, discrepancia_detectada_por,
+        assinatura_piloto_nome, assinatura_piloto_canac, assinatura_piloto_em,
+        retificado, auditoria
+      ) VALUES (
+        $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
+        $11, $12, $13, $14, $15, $16, $17, $18,
+        $19, $20, $21,
+        $22, $23, $24,
+        $25, $26, $27, $28, $29,
+        $30, $31, $32,
+        $33, $34
+      ) RETURNING *`,
       [
         id,
         aeronaveId,
+        numeroSequencial,
         data,
         de || null,
         para || null,
@@ -722,21 +918,373 @@ export async function addVoo(voo: HistoricoVoo): Promise<HistoricoVoo> {
         pax !== undefined && pax !== null ? Number(pax) : 0,
         pc !== undefined && pc !== null ? Number(pc) : 0,
         canac || null,
+        funcaoPiloto || 'P1',
         horasVoo,
-        piloto,
-        descricao
+        diurnoVal,
+        noturnoVal,
+        ifrVal,
+        combustivelTotal || null,
+        cargaTotal || null,
+        naturezaVoo || 'privado',
+        segundoTripulanteNome || null,
+        segundoTripulanteCanac || null,
+        segundoTripulanteFuncao || null,
+        piloto || '',
+        descricao || '',
+        discStatus,
+        discStatus === 'com_discrepancias' ? discrepanciaTexto || '' : null,
+        discDet,
+        assinaturaPilotoEm ? assinaturaPilotoNome || piloto || '' : null,
+        assinaturaPilotoEm ? assinaturaPilotoCanac || canac || null : null,
+        assinaturaPilotoEm || null,
+        false,
+        JSON.stringify(initialAudit),
       ]
     );
-    
+
     // Atualizar horas totais da aeronave (Partida -> Corte aplicado para Célula, Motor e Hélice)
     await p.query(
       'UPDATE aeronaves SET horas_totais = horas_totais + $1, horas_motor = horas_motor + $1, horas_helice = horas_helice + $1 WHERE id = $2',
       [horasVoo, aeronaveId]
     );
-    
-    return voo;
+
+    return mapHistoricoVooRow(inserted.rows[0]);
   } catch (err: any) {
     setDbConnectionError('Erro ao adicionar voo: ' + err.message);
+    throw err;
+  }
+}
+
+export async function signVooPilot(
+  id: string,
+  actor: { nome: string; canac?: string }
+): Promise<HistoricoVoo> {
+  try {
+    const p = checkPool();
+    const res = await p.query('SELECT * FROM historico_voos WHERE id = $1', [id]);
+    if (res.rows.length === 0) {
+      throw Object.assign(new Error('Registro de voo não encontrado.'), { statusCode: 404 });
+    }
+    const existing = mapHistoricoVooRow(res.rows[0]);
+    const nowIso = new Date().toISOString();
+    const nextAudit: VooAuditoriaEntry[] = [
+      ...(existing.auditoria || []),
+      {
+        id: `aud_${Date.now()}_sig_p`,
+        acao: 'assinatura_piloto',
+        atorNome: actor.nome || existing.piloto || 'Piloto em Comando',
+        atorPerfil: 'piloto',
+        atorDocumento: actor.canac || existing.canac || undefined,
+        timestamp: nowIso,
+      },
+    ];
+    const upd = await p.query(
+      `UPDATE historico_voos
+       SET assinatura_piloto_nome = $1,
+           assinatura_piloto_canac = $2,
+           assinatura_piloto_em = $3,
+           auditoria = $4
+       WHERE id = $5
+       RETURNING *`,
+      [
+        actor.nome || existing.piloto,
+        actor.canac || existing.canac || null,
+        nowIso,
+        JSON.stringify(nextAudit),
+        id,
+      ]
+    );
+    return mapHistoricoVooRow(upd.rows[0]);
+  } catch (err: any) {
+    setDbConnectionError('Erro ao assinar voo pelo piloto: ' + err.message);
+    throw err;
+  }
+}
+
+export async function signVooOperator(
+  id: string,
+  actor: { nome: string; perfil: 'cliente' | 'admin'; documento?: string }
+): Promise<HistoricoVoo> {
+  try {
+    const p = checkPool();
+    const res = await p.query('SELECT * FROM historico_voos WHERE id = $1', [id]);
+    if (res.rows.length === 0) {
+      throw Object.assign(new Error('Registro de voo não encontrado.'), { statusCode: 404 });
+    }
+    const existing = mapHistoricoVooRow(res.rows[0]);
+    const nowIso = new Date().toISOString();
+    const nextAudit: VooAuditoriaEntry[] = [
+      ...(existing.auditoria || []),
+      {
+        id: `aud_${Date.now()}_sig_op`,
+        acao: 'assinatura_operador',
+        atorNome: actor.nome || 'Operador',
+        atorPerfil: actor.perfil,
+        atorDocumento: actor.documento || undefined,
+        timestamp: nowIso,
+      },
+    ];
+    const upd = await p.query(
+      `UPDATE historico_voos
+       SET assinatura_operador_nome = $1,
+           assinatura_operador_perfil = $2,
+           assinatura_operador_em = $3,
+           auditoria = $4
+       WHERE id = $5
+       RETURNING *`,
+      [actor.nome || 'Operador', actor.perfil, nowIso, JSON.stringify(nextAudit), id]
+    );
+    return mapHistoricoVooRow(upd.rows[0]);
+  } catch (err: any) {
+    setDbConnectionError('Erro ao assinar voo pelo operador: ' + err.message);
+    throw err;
+  }
+}
+
+export async function signVoosOperatorBatch(
+  aeronaveId: string,
+  actor: { nome: string; perfil: 'cliente' | 'admin'; documento?: string }
+): Promise<number> {
+  try {
+    const p = checkPool();
+    const res = await p.query(
+      `SELECT * FROM historico_voos
+       WHERE aeronave_id = $1 AND assinatura_operador_em IS NULL`,
+      [aeronaveId]
+    );
+    let count = 0;
+    for (const row of res.rows) {
+      await signVooOperator(row.id, actor);
+      count++;
+    }
+    return count;
+  } catch (err: any) {
+    setDbConnectionError('Erro na assinatura em lote do operador: ' + err.message);
+    throw err;
+  }
+}
+
+export async function rectifyVoo(
+  id: string,
+  updates: Partial<HistoricoVoo> & { motivo: string },
+  actor: { nome: string; perfil: 'piloto' | 'cliente' | 'oficina' | 'admin'; documento?: string }
+): Promise<HistoricoVoo> {
+  try {
+    const p = checkPool();
+    const res = await p.query('SELECT * FROM historico_voos WHERE id = $1', [id]);
+    if (res.rows.length === 0) {
+      throw Object.assign(new Error('Registro de voo não encontrado.'), { statusCode: 404 });
+    }
+    const existing = mapHistoricoVooRow(res.rows[0]);
+    const motivo = String(updates.motivo || '').trim();
+    if (!motivo) {
+      throw Object.assign(new Error('Informe o motivo da retificação para a trilha de auditoria ANAC.'), {
+        statusCode: 400,
+      });
+    }
+
+    const nextVoo: HistoricoVoo = {
+      ...existing,
+      data: updates.data ?? existing.data,
+      de: updates.de !== undefined ? updates.de : existing.de,
+      para: updates.para !== undefined ? updates.para : existing.para,
+      partida: updates.partida !== undefined ? updates.partida : existing.partida,
+      decolagem: updates.decolagem !== undefined ? updates.decolagem : existing.decolagem,
+      pouso: updates.pouso !== undefined ? updates.pouso : existing.pouso,
+      corte: updates.corte !== undefined ? updates.corte : existing.corte,
+      pax: updates.pax !== undefined ? Number(updates.pax) : existing.pax,
+      pc: updates.pc !== undefined ? Number(updates.pc) : existing.pc,
+      piloto: updates.piloto !== undefined ? updates.piloto : existing.piloto,
+      canac: updates.canac !== undefined ? updates.canac : existing.canac,
+      funcaoPiloto: updates.funcaoPiloto !== undefined ? updates.funcaoPiloto : existing.funcaoPiloto,
+      horasVoo: updates.horasVoo !== undefined ? Number(updates.horasVoo) : existing.horasVoo,
+      horasDiurno: updates.horasDiurno !== undefined ? Number(updates.horasDiurno) : existing.horasDiurno,
+      horasNoturno: updates.horasNoturno !== undefined ? Number(updates.horasNoturno) : existing.horasNoturno,
+      horasIfr: updates.horasIfr !== undefined ? Number(updates.horasIfr) : existing.horasIfr,
+      combustivelTotal:
+        updates.combustivelTotal !== undefined ? updates.combustivelTotal : existing.combustivelTotal,
+      cargaTotal: updates.cargaTotal !== undefined ? updates.cargaTotal : existing.cargaTotal,
+      naturezaVoo: updates.naturezaVoo !== undefined ? updates.naturezaVoo : existing.naturezaVoo,
+      segundoTripulanteNome:
+        updates.segundoTripulanteNome !== undefined
+          ? updates.segundoTripulanteNome
+          : existing.segundoTripulanteNome,
+      segundoTripulanteCanac:
+        updates.segundoTripulanteCanac !== undefined
+          ? updates.segundoTripulanteCanac
+          : existing.segundoTripulanteCanac,
+      segundoTripulanteFuncao:
+        updates.segundoTripulanteFuncao !== undefined
+          ? updates.segundoTripulanteFuncao
+          : existing.segundoTripulanteFuncao,
+      descricao: updates.descricao !== undefined ? updates.descricao : existing.descricao,
+      discrepanciaStatus:
+        updates.discrepanciaStatus !== undefined
+          ? updates.discrepanciaStatus
+          : existing.discrepanciaStatus,
+      discrepanciaTexto:
+        updates.discrepanciaTexto !== undefined ? updates.discrepanciaTexto : existing.discrepanciaTexto,
+      discrepanciaDetectadaPor:
+        updates.discrepanciaDetectadaPor !== undefined
+          ? updates.discrepanciaDetectadaPor
+          : existing.discrepanciaDetectadaPor,
+    };
+
+    const trackedFields: (keyof HistoricoVoo)[] = [
+      'data',
+      'de',
+      'para',
+      'partida',
+      'decolagem',
+      'pouso',
+      'corte',
+      'pax',
+      'pc',
+      'piloto',
+      'canac',
+      'funcaoPiloto',
+      'horasVoo',
+      'horasDiurno',
+      'horasNoturno',
+      'horasIfr',
+      'combustivelTotal',
+      'cargaTotal',
+      'naturezaVoo',
+      'segundoTripulanteNome',
+      'segundoTripulanteCanac',
+      'segundoTripulanteFuncao',
+      'descricao',
+      'discrepanciaStatus',
+      'discrepanciaTexto',
+    ];
+    const alteracoes: Record<string, { antes: any; depois: any }> = {};
+    for (const f of trackedFields) {
+      const before = existing[f] ?? '';
+      const after = nextVoo[f] ?? '';
+      if (String(before) !== String(after)) {
+        alteracoes[f] = { antes: existing[f] ?? null, depois: nextVoo[f] ?? null };
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    const nextAudit: VooAuditoriaEntry[] = [
+      ...(existing.auditoria || []),
+      {
+        id: `aud_${Date.now()}_ret`,
+        acao: 'retificacao',
+        atorNome: actor.nome || 'Usuário',
+        atorPerfil: actor.perfil,
+        atorDocumento: actor.documento || undefined,
+        timestamp: nowIso,
+        motivo,
+        alteracoes,
+      },
+    ];
+
+    const deltaHoras = Number(((nextVoo.horasVoo || 0) - (existing.horasVoo || 0)).toFixed(2));
+
+    const upd = await p.query(
+      `UPDATE historico_voos
+       SET data = $1, de = $2, para = $3, partida = $4, decolagem = $5, pouso = $6, corte = $7,
+           pax = $8, pc = $9, piloto = $10, canac = $11, funcao_piloto = $12,
+           horas_voo = $13, horas_diurno = $14, horas_noturno = $15, horas_ifr = $16,
+           combustivel_total = $17, carga_total = $18, natureza_voo = $19,
+           segundo_tripulante_nome = $20, segundo_tripulante_canac = $21, segundo_tripulante_funcao = $22,
+           descricao = $23, discrepancia_status = $24, discrepancia_texto = $25, discrepancia_detectada_por = $26,
+           assinatura_operador_nome = NULL, assinatura_operador_perfil = NULL, assinatura_operador_em = NULL,
+           retificado = TRUE, auditoria = $27
+       WHERE id = $28
+       RETURNING *`,
+      [
+        nextVoo.data,
+        nextVoo.de || null,
+        nextVoo.para || null,
+        nextVoo.partida || null,
+        nextVoo.decolagem || null,
+        nextVoo.pouso || null,
+        nextVoo.corte || null,
+        nextVoo.pax ?? 0,
+        nextVoo.pc ?? 0,
+        nextVoo.piloto || '',
+        nextVoo.canac || null,
+        nextVoo.funcaoPiloto || 'P1',
+        nextVoo.horasVoo,
+        nextVoo.horasDiurno ?? nextVoo.horasVoo,
+        nextVoo.horasNoturno ?? 0,
+        nextVoo.horasIfr ?? 0,
+        nextVoo.combustivelTotal || null,
+        nextVoo.cargaTotal || null,
+        nextVoo.naturezaVoo || 'privado',
+        nextVoo.segundoTripulanteNome || null,
+        nextVoo.segundoTripulanteCanac || null,
+        nextVoo.segundoTripulanteFuncao || null,
+        nextVoo.descricao || '',
+        nextVoo.discrepanciaStatus || 'sem_discrepancias',
+        nextVoo.discrepanciaStatus === 'com_discrepancias' ? nextVoo.discrepanciaTexto || '' : null,
+        nextVoo.discrepanciaStatus === 'com_discrepancias' ? nextVoo.discrepanciaDetectadaPor || null : null,
+        JSON.stringify(nextAudit),
+        id,
+      ]
+    );
+
+    if (deltaHoras !== 0) {
+      await p.query(
+        'UPDATE aeronaves SET horas_totais = GREATEST(0, horas_totais + $1), horas_motor = GREATEST(0, horas_motor + $1), horas_helice = GREATEST(0, horas_helice + $1) WHERE id = $2',
+        [deltaHoras, existing.aeronaveId]
+      );
+    }
+
+    return mapHistoricoVooRow(upd.rows[0]);
+  } catch (err: any) {
+    setDbConnectionError('Erro ao retificar voo: ' + err.message);
+    throw err;
+  }
+}
+
+export async function resolveDiscrepanciaVoo(
+  id: string,
+  corrective: { texto: string; executante: string; data: string },
+  actor: { nome: string; perfil: 'piloto' | 'cliente' | 'oficina' | 'admin'; documento?: string }
+): Promise<HistoricoVoo> {
+  try {
+    const p = checkPool();
+    const res = await p.query('SELECT * FROM historico_voos WHERE id = $1', [id]);
+    if (res.rows.length === 0) {
+      throw Object.assign(new Error('Registro de voo não encontrado.'), { statusCode: 404 });
+    }
+    const existing = mapHistoricoVooRow(res.rows[0]);
+    const nowIso = new Date().toISOString();
+    const nextAudit: VooAuditoriaEntry[] = [
+      ...(existing.auditoria || []),
+      {
+        id: `aud_${Date.now()}_cor`,
+        acao: 'acao_corretiva',
+        atorNome: actor.nome || corrective.executante || 'Oficina',
+        atorPerfil: actor.perfil,
+        atorDocumento: actor.documento || undefined,
+        timestamp: nowIso,
+        motivo: corrective.texto,
+      },
+    ];
+    const upd = await p.query(
+      `UPDATE historico_voos
+       SET acao_corretiva_texto = $1,
+           acao_corretiva_executante = $2,
+           acao_corretiva_data = $3,
+           auditoria = $4
+       WHERE id = $5
+       RETURNING *`,
+      [
+        corrective.texto,
+        corrective.executante,
+        corrective.data,
+        JSON.stringify(nextAudit),
+        id,
+      ]
+    );
+    return mapHistoricoVooRow(upd.rows[0]);
+  } catch (err: any) {
+    setDbConnectionError('Erro ao registrar ação corretiva: ' + err.message);
     throw err;
   }
 }
@@ -744,10 +1292,20 @@ export async function addVoo(voo: HistoricoVoo): Promise<HistoricoVoo> {
 export async function deleteVoo(id: string): Promise<void> {
   try {
     const p = checkPool();
-    // Buscar voo para subtrair as horas
-    const vooRes = await p.query('SELECT aeronave_id, horas_voo FROM historico_voos WHERE id = $1', [id]);
+    const vooRes = await p.query(
+      'SELECT aeronave_id, horas_voo, assinatura_piloto_em, assinatura_operador_em FROM historico_voos WHERE id = $1',
+      [id]
+    );
     if (vooRes.rows.length > 0) {
-      const { aeronave_id, horas_voo } = vooRes.rows[0];
+      const { aeronave_id, horas_voo, assinatura_piloto_em, assinatura_operador_em } = vooRes.rows[0];
+      if (assinatura_piloto_em || assinatura_operador_em) {
+        throw Object.assign(
+          new Error(
+            'Registros assinados no Diário de Bordo RBAC 91 não podem ser excluídos. Utilize "Retificar" para manter a trilha de auditoria.'
+          ),
+          { statusCode: 403 }
+        );
+      }
       await p.query('DELETE FROM historico_voos WHERE id = $1', [id]);
       await p.query(
         'UPDATE aeronaves SET horas_totais = GREATEST(0, horas_totais - $1), horas_motor = GREATEST(0, horas_motor - $1), horas_helice = GREATEST(0, horas_helice - $1) WHERE id = $2',

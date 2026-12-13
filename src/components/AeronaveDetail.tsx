@@ -3,9 +3,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { Aeronave, Cliente, HistoricoVoo, ComponenteControlado, InspecaoPeriodica, RevisaoLaudo, AnexoComponente, Caderneta, HistoricoCumprimento } from '../types';
 import { calcularAlerta, calcularTodosAlertas, calcularAlertaInspecao, calcularTodosAlertasInspecoes, formatDataBR, obterDataHojeISO } from '../utils';
+import { useOnlineStatus } from '../hooks/useOnlineStatus';
 import {
   getAeronaveDetailCache,
   saveAeronaveDetailCache,
@@ -24,6 +25,13 @@ import {
   getDefaultLatestPorteKeys,
 } from '../utils/porteObrigatorio';
 import {
+  filterVoosUltimos30Dias,
+  generateDiarioRbac91PdfBlob,
+  getFuncaoLabel,
+  getNaturezaLabel,
+  getPrazoAssinaturaOperador,
+} from '../utils/diarioRbac91';
+import {
   Wrench,
   Gauge,
   Calendar,
@@ -32,6 +40,7 @@ import {
   Upload,
   AlertTriangle,
   CheckCircle,
+  CheckCircle2,
   Plus,
   Trash2,
   Download,
@@ -40,17 +49,22 @@ import {
   Clock,
   User,
   ShieldAlert,
+  ShieldCheck,
   Paperclip,
   Activity,
   FileSpreadsheet,
+  FileCheck2,
   X,
   Eye,
+  Edit3,
+  PenTool,
   ClipboardCheck,
   CloudUpload,
   BookOpen,
   ExternalLink
 } from 'lucide-react';
 import InlinePdfViewer from './InlinePdfViewer';
+import { VooRbac91FormModal, VooDetailAuditModal } from './DiarioRbac91Modals';
 
 const MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024; // 50MB
 
@@ -101,47 +115,17 @@ export default function AeronaveDetail({
   const [inspSistemaFilter, setInspSistemaFilter] = useState<'todos' | 'celula' | 'motor'>('todos');
   const [cadFilter, setCadFilter] = useState<'todos' | 'celula' | 'motor' | 'helice'>('todos');
 
-  // Formulário: Diário de Bordo (Voo)
+  const { isOnline } = useOnlineStatus();
+
+  // Diário de Bordo RBAC 91 (Modais, filtros e confirmações)
   const [isVooFormOpen, setIsVooFormOpen] = useState(false);
-  const [vooData, setVooData] = useState(obterDataHojeISO());
-  const [vooDe, setVooDe] = useState('');
-  const [vooPara, setVooPara] = useState('');
-  const [vooPartida, setVooPartida] = useState('');
-  const [vooDecolagem, setVooDecolagem] = useState('');
-  const [vooPouso, setVooPouso] = useState('');
-  const [vooCorte, setVooCorte] = useState('');
-  const [vooPax, setVooPax] = useState('');
-  const [vooPc, setVooPc] = useState('');
-  const [vooPiloto, setVooPiloto] = useState('');
-  const [vooCanac, setVooCanac] = useState('');
-  const [vooDescricao, setVooDescricao] = useState('');
-  const [vooFormError, setVooFormError] = useState('');
-  const [vooListNotice, setVooListNotice] = useState<{ type: 'info' | 'warning'; text: string } | null>(null);
-
-  const formatTimeHHMM = (raw: string): string => {
-    const digits = raw.replace(/\D/g, '').slice(0, 4);
-    if (digits.length <= 2) return digits;
-    return `${digits.slice(0, 2)}:${digits.slice(2)}`;
-  };
-
-  const isValidHHMM = (val: string): boolean => {
-    return /^([01]\d|2[0-3]):([0-5]\d)$/.test(val);
-  };
-
-  const calcularDuracaoDecimal = (partida: string, corte: string): number => {
-    if (!isValidHHMM(partida) || !isValidHHMM(corte)) return 0;
-    const [pH, pM] = partida.split(':').map(Number);
-    const [cH, cM] = corte.split(':').map(Number);
-    const startMin = pH * 60 + pM;
-    let endMin = cH * 60 + cM;
-    if (endMin < startMin) {
-      endMin += 24 * 60; // Voo que vira a meia-noite
-    }
-    const diffMin = endMin - startMin;
-    return Number((diffMin / 60).toFixed(2));
-  };
-
-  const vooHorasCalculado = calcularDuracaoDecimal(vooPartida, vooCorte);
+  const [vooFormMode, setVooFormMode] = useState<'create' | 'rectify'>('create');
+  const [editingVoo, setEditingVoo] = useState<HistoricoVoo | null>(null);
+  const [detailVoo, setDetailVoo] = useState<HistoricoVoo | null>(null);
+  const [vooFilter, setVooFilter] = useState<'30d' | 'todos' | 'pendentes' | 'discrepancias'>('30d');
+  const [confirmDeleteVooId, setConfirmDeleteVooId] = useState<string | null>(null);
+  const [batchSigningOperador, setBatchSigningOperador] = useState(false);
+  const [vooListNotice, setVooListNotice] = useState<{ type: 'info' | 'warning' | 'success'; text: string } | null>(null);
 
   // Formulário: Cadastrar Componente
   const [isCompFormOpen, setIsCompFormOpen] = useState(false);
@@ -236,6 +220,19 @@ export default function AeronaveDetail({
       setPdfPreviewError(null);
       setPdfPreviewLoading(false);
       return;
+    }
+
+    if (pdfPreview.dados.startsWith('blob:')) {
+      setPdfPreviewUrl(pdfPreview.dados);
+      setPdfPreviewError(null);
+      setPdfPreviewLoading(false);
+      return () => {
+        try {
+          URL.revokeObjectURL(pdfPreview.dados);
+        } catch {
+          // ignore
+        }
+      };
     }
 
     let cancelled = false;
@@ -383,150 +380,354 @@ export default function AeronaveDetail({
   const inspecoesPorteObrigatorio = inspecoes.filter((i) => Boolean(i.porteObrigatorio));
   const porteObrigatorioCount = componentesPorteObrigatorio.length + inspecoesPorteObrigatorio.length;
 
-  // --- SUBMISSÃO DIÁRIO DE VOO ---
+  // --- DIÁRIO DE BORDO RBAC 91 (CRIAÇÃO, RETIFICAÇÃO, ASSINATURAS & PDF) ---
+  useEffect(() => {
+    if (!detailVoo) return;
+    const latest = voos.find((v) => v.id === detailVoo.id);
+    if (latest) setDetailVoo(latest);
+  }, [voos, detailVoo]);
+
+  const voosUltimos30 = useMemo(() => filterVoosUltimos30Dias(voos), [voos]);
+  const voosPendentesOperador = useMemo(
+    () => voos.filter((v) => !v.pendingSync && !v.assinaturaOperadorEm),
+    [voos]
+  );
+  const voosDiscrepancias = useMemo(
+    () => voos.filter((v) => v.discrepanciaStatus === 'com_discrepancias' || Boolean(v.discrepanciaTexto)),
+    [voos]
+  );
+  const filteredVoos = useMemo(() => {
+    if (vooFilter === '30d') return voosUltimos30;
+    if (vooFilter === 'pendentes') return voosPendentesOperador;
+    if (vooFilter === 'discrepancias') return voosDiscrepancias;
+    return voos;
+  }, [vooFilter, voosUltimos30, voosPendentesOperador, voosDiscrepancias, voos]);
+
+  const actorNomePadrao =
+    userRole === 'piloto'
+      ? pilotoUser?.nome || 'Piloto'
+      : userRole === 'cliente'
+      ? cliente.nome
+      : userRole === 'oficina'
+      ? 'Oficina / Manutenção'
+      : 'Administração';
+  const actorPerfilPadrao =
+    userRole === 'piloto'
+      ? 'piloto'
+      : userRole === 'cliente'
+      ? 'cliente'
+      : userRole === 'oficina'
+      ? 'oficina'
+      : 'admin';
+  const actorDocPadrao =
+    userRole === 'piloto'
+      ? pilotoUser?.canac
+        ? `ANAC ${pilotoUser.canac}`
+        : undefined
+      : cliente.documento || undefined;
+
   const openNovoVoo = () => {
-    setVooData(obterDataHojeISO());
-    setVooDe('');
-    setVooPara('');
-    setVooPartida('');
-    setVooDecolagem('');
-    setVooPouso('');
-    setVooCorte('');
-    setVooPax('');
-    setVooPc('');
-    setVooPiloto(pilotoUser?.nome || '');
-    setVooCanac(pilotoUser?.canac || '');
-    setVooDescricao('');
-    setVooFormError('');
+    setVooFormMode('create');
+    setEditingVoo(null);
     setIsVooFormOpen(true);
   };
 
-  const handleAddVoo = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setVooFormError('');
+  const openRetificarVoo = (v: HistoricoVoo) => {
+    setDetailVoo(null);
+    setVooFormMode('rectify');
+    setEditingVoo(v);
+    setIsVooFormOpen(true);
+  };
 
-    const deClean = vooDe.trim().toUpperCase();
-    const paraClean = vooPara.trim().toUpperCase();
-
-    if (deClean.length !== 4 || paraClean.length !== 4) {
-      setVooFormError('Os campos "De" e "Para" devem conter exatamente 4 caracteres.');
-      return;
-    }
-
-    if (!isValidHHMM(vooPartida) || !isValidHHMM(vooDecolagem) || !isValidHHMM(vooPouso) || !isValidHHMM(vooCorte)) {
-      setVooFormError('Preencha Partida, Decolagem, Pouso e Corte no formato válido HH:MM (ex: 08:30).');
-      return;
-    }
-
-    if (vooCanac.trim() && vooCanac.trim().length !== 6) {
-      setVooFormError('O campo CANAC deve conter exatamente 6 números.');
-      return;
-    }
-
-    const duracaoDecimal = calcularDuracaoDecimal(vooPartida, vooCorte);
-    if (duracaoDecimal <= 0) {
-      setVooFormError('A duração calculada entre Partida e Corte deve ser maior que 0.');
-      return;
-    }
-
-    const vooPayload: HistoricoVoo = {
-      id: `voo_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-      aeronaveId: aeronave.id,
-      data: vooData,
-      de: deClean,
-      para: paraClean,
-      partida: vooPartida,
-      decolagem: vooDecolagem,
-      pouso: vooPouso,
-      corte: vooCorte,
-      pax: vooPax !== '' ? Number(vooPax) : 0,
-      pc: vooPc !== '' ? Number(vooPc) : 0,
-      canac: vooCanac.trim() || undefined,
-      horasVoo: duracaoDecimal,
-      piloto: vooPiloto.trim(),
-      descricao: vooDescricao.trim()
-    };
-
-    const resetVooFormAndRefresh = () => {
-      setIsVooFormOpen(false);
-      setVooDe('');
-      setVooPara('');
-      setVooPartida('');
-      setVooDecolagem('');
-      setVooPouso('');
-      setVooCorte('');
-      setVooPax('');
-      setVooPc('');
-      setVooPiloto('');
-      setVooCanac('');
-      setVooDescricao('');
-      onRefreshAeronave();
-      void fetchData();
-    };
-
+  const handleSubmitCreateVoo = async (vooPayload: HistoricoVoo): Promise<string | null> => {
     const saveOffline = async () => {
       await queuePendingVoo(vooPayload);
       setVooListNotice({
         type: 'info',
-        text: `Voo salvo offline (${duracaoDecimal.toFixed(2)} hs Partida → Corte). As horas de Célula, Motor e Hélice já foram atualizadas nos alertas e serão sincronizadas automaticamente ao reconectar.`,
+        text: `Etapa salva offline (${vooPayload.horasVoo.toFixed(2)} hs Partida → Corte). As horas já foram atualizadas e a etapa será sincronizada automaticamente ao reconectar.`,
       });
-      resetVooFormAndRefresh();
+      onRefreshAeronave();
+      void fetchData();
+      return null;
     };
 
-    if (typeof navigator !== 'undefined' && !navigator.onLine) {
-      await saveOffline();
-      return;
+    if (!isOnline) {
+      return await saveOffline();
     }
 
     try {
       const response = await fetch('/api/historico', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(vooPayload)
+        body: JSON.stringify(vooPayload),
       });
       if (response.ok) {
-        setVooListNotice(null);
-        resetVooFormAndRefresh();
-      } else if (response.status >= 500) {
-        await saveOffline();
-      } else {
-        const errData = await response.json().catch(() => null);
-        setVooFormError(errData?.error || 'Não foi possível registrar o voo.');
+        setVooListNotice({
+          type: 'success',
+          text: `Etapa ${vooPayload.de} → ${vooPayload.para} (${vooPayload.horasVoo.toFixed(2)} hs) registrada no Diário RBAC 91.`,
+        });
+        onRefreshAeronave();
+        void fetchData();
+        return null;
       }
-    } catch (e) {
-      console.warn('Sem conexão com o servidor, salvando voo na fila offline:', e);
-      await saveOffline();
+      if (response.status >= 500) {
+        return await saveOffline();
+      }
+      const errData = await response.json().catch(() => null);
+      return errData?.error || 'Não foi possível registrar a etapa.';
+    } catch {
+      return await saveOffline();
     }
   };
 
-  const handleDeleteVoo = async (id: string, isPending?: boolean) => {
-    if (isPending) {
-      if (confirm('Remover este voo da fila offline? Ele ainda não foi enviado ao servidor e suas horas serão revertidas.')) {
-        await removePendingVoo(id);
+  const handleSubmitRectifyVoo = async (
+    vooId: string,
+    updates: Partial<HistoricoVoo> & { motivo: string }
+  ): Promise<string | null> => {
+    if (!isOnline) {
+      return 'Conecte-se à internet para registrar uma retificação oficial.';
+    }
+    try {
+      const response = await fetch(`/api/historico/${vooId}/retificar`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...updates,
+          actor: {
+            nome: actorNomePadrao,
+            perfil: actorPerfilPadrao,
+            documento: actorDocPadrao,
+          },
+        }),
+      });
+      if (response.ok) {
+        setVooListNotice({
+          type: 'success',
+          text: 'Etapa retificada e registrada na trilha de auditoria RBAC 91.',
+        });
         onRefreshAeronave();
         void fetchData();
+        return null;
       }
+      const errData = await response.json().catch(() => null);
+      return errData?.error || 'Não foi possível retificar a etapa.';
+    } catch {
+      return 'Falha de conexão ao retificar etapa.';
+    }
+  };
+
+  const handleSignPiloto = async (voo: HistoricoVoo) => {
+    if (!isOnline) {
+      setVooListNotice({
+        type: 'warning',
+        text: 'Conecte-se à internet para assinar uma etapa já sincronizada.',
+      });
+      return;
+    }
+    try {
+      const res = await fetch(`/api/historico/${voo.id}/assinar-piloto`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          nome: pilotoUser?.nome || voo.piloto || actorNomePadrao,
+          canac: pilotoUser?.canac || voo.canac,
+        }),
+      });
+      if (res.ok) {
+        setVooListNotice({
+          type: 'success',
+          text: 'Etapa assinada pelo Piloto em Comando (PIC).',
+        });
+        void fetchData();
+      } else {
+        const err = await res.json().catch(() => null);
+        setVooListNotice({ type: 'warning', text: err?.error || 'Não foi possível assinar como PIC.' });
+      }
+    } catch {
+      setVooListNotice({ type: 'warning', text: 'Falha de conexão ao assinar etapa.' });
+    }
+  };
+
+  const handleSignOperador = async (voo: HistoricoVoo) => {
+    if (!isOnline) {
+      setVooListNotice({
+        type: 'warning',
+        text: 'Conecte-se à internet para registrar a assinatura do Operador / Proprietário.',
+      });
+      return;
+    }
+    try {
+      const res = await fetch(`/api/historico/${voo.id}/assinar-operador`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          nome: cliente.nome || actorNomePadrao,
+          perfil: userRole === 'admin' ? 'admin' : 'cliente',
+          documento: cliente.documento || undefined,
+        }),
+      });
+      if (res.ok) {
+        setVooListNotice({
+          type: 'success',
+          text: 'Etapa conferida e assinada pelo Operador / Proprietário.',
+        });
+        void fetchData();
+      } else {
+        const err = await res.json().catch(() => null);
+        setVooListNotice({ type: 'warning', text: err?.error || 'Não foi possível assinar como Operador.' });
+      }
+    } catch {
+      setVooListNotice({ type: 'warning', text: 'Falha de conexão ao registrar assinatura do Operador.' });
+    }
+  };
+
+  const handleSignOperadorBatch = async () => {
+    if (!isOnline) {
+      setVooListNotice({
+        type: 'warning',
+        text: 'Conecte-se à internet para assinar as etapas pendentes em lote.',
+      });
+      return;
+    }
+    if (voosPendentesOperador.length === 0) return;
+    setBatchSigningOperador(true);
+    try {
+      const res = await fetch('/api/historico/assinar-operador-lote', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          aeronaveId: aeronave.id,
+          vooIds: voosPendentesOperador.map((v) => v.id),
+          nome: cliente.nome || actorNomePadrao,
+          perfil: userRole === 'admin' ? 'admin' : 'cliente',
+          documento: cliente.documento || undefined,
+        }),
+      });
+      if (res.ok) {
+        const data = await res.json().catch(() => null);
+        setVooListNotice({
+          type: 'success',
+          text: `${data?.assinados ?? voosPendentesOperador.length} etapa(s) conferida(s) e assinada(s) pelo Operador / Proprietário.`,
+        });
+        void fetchData();
+      } else {
+        const err = await res.json().catch(() => null);
+        setVooListNotice({ type: 'warning', text: err?.error || 'Falha ao assinar lote de etapas.' });
+      }
+    } catch {
+      setVooListNotice({ type: 'warning', text: 'Falha de conexão ao assinar etapas em lote.' });
+    } finally {
+      setBatchSigningOperador(false);
+    }
+  };
+
+  const handleResolveDiscrepancia = async (
+    voo: HistoricoVoo,
+    payload: { texto: string; executante: string; data: string }
+  ): Promise<string | null> => {
+    if (!isOnline) {
+      return 'Conecte-se à internet para salvar a ação corretiva.';
+    }
+    try {
+      const res = await fetch(`/api/historico/${voo.id}/acao-corretiva`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...payload,
+          actor: {
+            nome: actorNomePadrao,
+            perfil: actorPerfilPadrao,
+            documento: actorDocPadrao,
+          },
+        }),
+      });
+      if (res.ok) {
+        setVooListNotice({
+          type: 'success',
+          text: 'Ação corretiva registrada na Parte II com sucesso.',
+        });
+        void fetchData();
+        return null;
+      }
+      const err = await res.json().catch(() => null);
+      return err?.error || 'Não foi possível salvar a ação corretiva.';
+    } catch {
+      return 'Falha de conexão ao salvar ação corretiva.';
+    }
+  };
+
+  const handleOpenPdfMirror = () => {
+    const scopeLabel =
+      vooFilter === '30d'
+        ? 'Últimos 30 dias (Art. 7º)'
+        : vooFilter === 'pendentes'
+        ? 'Pendentes Assinatura Operador'
+        : vooFilter === 'discrepancias'
+        ? 'Discrepâncias Técnicas (Parte II)'
+        : 'Histórico Completo';
+    const { blob, fileName } = generateDiarioRbac91PdfBlob({
+      aeronave,
+      cliente,
+      voos: filteredVoos,
+      cadernetas,
+      escopoLabel: scopeLabel,
+    });
+    const objUrl = URL.createObjectURL(blob);
+    setPdfPreviewBlob(blob);
+    setPdfPreview({ nome: fileName, dados: objUrl });
+  };
+
+  const handleDeleteVoo = async (voo: HistoricoVoo) => {
+    if (voo.pendingSync) {
+      await removePendingVoo(voo.id);
+      setConfirmDeleteVooId(null);
+      setVooListNotice({
+        type: 'info',
+        text: 'Etapa removida da fila offline antes do envio.',
+      });
+      onRefreshAeronave();
+      void fetchData();
       return;
     }
 
-    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    if (voo.assinaturaPilotoEm || voo.assinaturaOperadorEm) {
+      setConfirmDeleteVooId(null);
       setVooListNotice({
         type: 'warning',
-        text: 'Para excluir um voo já sincronizado com o banco de dados, é necessário estar conectado à internet.',
+        text: 'Etapas assinadas no Diário RBAC 91 são imutáveis e não podem ser excluídas. Use "Retificar".',
       });
       return;
     }
 
-    if (confirm('Tem certeza de que deseja remover este registro de voo? As horas acumuladas da aeronave serão ajustadas automaticamente.')) {
-      try {
-        const res = await fetch(`/api/historico/${id}`, { method: 'DELETE' });
-        if (res.ok) {
-          onRefreshAeronave();
-          void fetchData();
-        }
-      } catch (e) {
-        console.error(e);
+    if (!isOnline) {
+      setConfirmDeleteVooId(null);
+      setVooListNotice({
+        type: 'warning',
+        text: 'Para excluir um registro já sincronizado, é necessário estar conectado à internet.',
+      });
+      return;
+    }
+
+    try {
+      const res = await fetch(`/api/historico/${voo.id}`, { method: 'DELETE' });
+      if (res.ok) {
+        setConfirmDeleteVooId(null);
+        onRefreshAeronave();
+        void fetchData();
+      } else {
+        const err = await res.json().catch(() => null);
+        setConfirmDeleteVooId(null);
+        setVooListNotice({
+          type: 'warning',
+          text: err?.error || 'Não foi possível excluir esta etapa.',
+        });
       }
+    } catch {
+      setConfirmDeleteVooId(null);
+      setVooListNotice({
+        type: 'warning',
+        text: 'Falha de conexão ao tentar excluir etapa.',
+      });
     }
   };
 
@@ -1160,25 +1361,32 @@ export default function AeronaveDetail({
   return (
     <div className="space-y-6" id={`aeronave-workspace-${aeronave.matricula}`}>
       {/* Visual principal da aeronave */}
-      <div className="bg-slate-800/40 rounded-2xl p-6 border border-slate-700/50 shadow-xl overflow-hidden flex flex-col gap-6">
-        <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-6 w-full">
-          <div className="space-y-3">
-            <div className="flex flex-wrap items-center gap-3">
-              <span className="text-[10px] font-bold uppercase tracking-widest bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 px-2.5 py-0.5 rounded-full inline-block">
+      <div className="bg-slate-800/40 rounded-2xl p-4 sm:p-6 border border-slate-700/50 shadow-xl overflow-hidden flex flex-col gap-5">
+        <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-5 w-full">
+          <div className="space-y-2.5">
+            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-slate-400">
+              <span className="font-bold uppercase tracking-wider text-emerald-400">
                 AERONAVE ATIVA
               </span>
-              <span className="text-[11px] text-slate-400">Proprietário: <strong className="text-slate-200">{cliente.nome}</strong></span>
+              <span className="text-slate-600">·</span>
+              <span>Operador: <strong className="text-slate-200">{cliente.nome}</strong></span>
             </div>
-            <h1 className="text-3xl font-display font-extrabold text-white tracking-tight flex flex-wrap items-center gap-2">
+            <h1 className="text-2xl sm:text-3xl font-display font-extrabold text-white tracking-tight flex flex-wrap items-center gap-2">
               {aeronave.matricula}
-              <span className="text-xs font-semibold text-slate-300 px-3 py-1 bg-slate-700/50 rounded-full border border-slate-600/30">
+              <span className="text-xs font-semibold text-slate-300 px-2.5 py-1 bg-slate-700/50 rounded-lg border border-slate-600/30">
                 {aeronave.fabricante} {aeronave.modelo}
               </span>
             </h1>
-            <p className="text-xs text-slate-400 flex items-center gap-3 font-mono">
+            <p className="text-xs text-slate-400 flex flex-wrap items-center gap-x-2.5 gap-y-1 font-mono">
               <span>Fabricação: <strong className="text-slate-300">{aeronave.ano}</strong></span>
-              <span className="text-slate-600">•</span>
-              <span>ID Interno: <strong className="text-slate-300">{aeronave.id}</strong></span>
+              {aeronave.numeroSerie && (
+                <>
+                  <span className="text-slate-600">·</span>
+                  <span>S/N: <strong className="text-slate-300">{aeronave.numeroSerie}</strong></span>
+                </>
+              )}
+              <span className="text-slate-600">·</span>
+              <span>ID: <strong className="text-slate-300">{aeronave.id}</strong></span>
             </p>
           </div>
           
@@ -1290,10 +1498,10 @@ export default function AeronaveDetail({
           )}
         </div>
       ) : (
-        <div className="flex flex-wrap border-b border-slate-700/40 gap-1 bg-slate-900/30 p-1 rounded-2xl w-fit">
+        <div className="flex overflow-x-auto sm:flex-wrap border-b border-slate-700/40 gap-1 bg-slate-900/30 p-1 rounded-2xl max-w-full sm:w-fit">
           <button
             onClick={() => setActiveTab('mapa')}
-            className={`flex items-center gap-2 px-4 py-2.5 text-xs font-semibold cursor-pointer transition-all rounded-xl ${
+            className={`flex items-center gap-2 px-3.5 sm:px-4 min-h-[40px] py-2 text-xs font-semibold cursor-pointer transition-all rounded-xl whitespace-nowrap flex-shrink-0 ${
               activeTab === 'mapa'
                 ? 'bg-sky-500/15 text-sky-400 border border-sky-500/25'
                 : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/40 border border-transparent'
@@ -1305,7 +1513,7 @@ export default function AeronaveDetail({
 
           <button
             onClick={() => setActiveTab('componentes')}
-            className={`flex items-center gap-2 px-4 py-2.5 text-xs font-semibold cursor-pointer transition-all rounded-xl ${
+            className={`flex items-center gap-2 px-3.5 sm:px-4 min-h-[40px] py-2 text-xs font-semibold cursor-pointer transition-all rounded-xl whitespace-nowrap flex-shrink-0 ${
               activeTab === 'componentes'
                 ? 'bg-sky-500/15 text-sky-400 border border-sky-500/25'
                 : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/40 border border-transparent'
@@ -1317,7 +1525,7 @@ export default function AeronaveDetail({
 
           <button
             onClick={() => setActiveTab('inspecoes')}
-            className={`flex items-center gap-2 px-4 py-2.5 text-xs font-semibold cursor-pointer transition-all rounded-xl ${
+            className={`flex items-center gap-2 px-3.5 sm:px-4 min-h-[40px] py-2 text-xs font-semibold cursor-pointer transition-all rounded-xl whitespace-nowrap flex-shrink-0 ${
               activeTab === 'inspecoes'
                 ? 'bg-sky-500/15 text-sky-400 border border-sky-500/25'
                 : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/40 border border-transparent'
@@ -1329,7 +1537,7 @@ export default function AeronaveDetail({
 
           <button
             onClick={() => setActiveTab('voos')}
-            className={`flex items-center gap-2 px-4 py-2.5 text-xs font-semibold cursor-pointer transition-all rounded-xl ${
+            className={`flex items-center gap-2 px-3.5 sm:px-4 min-h-[40px] py-2 text-xs font-semibold cursor-pointer transition-all rounded-xl whitespace-nowrap flex-shrink-0 ${
               activeTab === 'voos'
                 ? 'bg-sky-500/15 text-sky-400 border border-sky-500/25'
                 : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/40 border border-transparent'
@@ -1341,7 +1549,7 @@ export default function AeronaveDetail({
 
           <button
             onClick={() => setActiveTab('cadernetas')}
-            className={`flex items-center gap-2 px-4 py-2.5 text-xs font-semibold cursor-pointer transition-all rounded-xl ${
+            className={`flex items-center gap-2 px-3.5 sm:px-4 min-h-[40px] py-2 text-xs font-semibold cursor-pointer transition-all rounded-xl whitespace-nowrap flex-shrink-0 ${
               activeTab === 'cadernetas'
                 ? 'bg-sky-500/15 text-sky-400 border border-sky-500/25'
                 : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/40 border border-transparent'
@@ -1353,7 +1561,7 @@ export default function AeronaveDetail({
 
           <button
             onClick={() => setActiveTab('laudos')}
-            className={`flex items-center gap-2 px-4 py-2.5 text-xs font-semibold cursor-pointer transition-all rounded-xl ${
+            className={`flex items-center gap-2 px-3.5 sm:px-4 min-h-[40px] py-2 text-xs font-semibold cursor-pointer transition-all rounded-xl whitespace-nowrap flex-shrink-0 ${
               activeTab === 'laudos'
                 ? 'bg-sky-500/15 text-sky-400 border border-sky-500/25'
                 : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/40 border border-transparent'
@@ -1366,7 +1574,7 @@ export default function AeronaveDetail({
       )}
 
       {/* --- CONTEÚDO DA TAB --- */}
-      <div className="bg-slate-800/20 rounded-2xl border border-slate-700/50 p-6 shadow-xl" id="tab-content" style={{ contentVisibility: 'auto' }}>
+      <div className="bg-slate-800/20 rounded-2xl border border-slate-700/50 p-4 sm:p-6 shadow-xl" id="tab-content" style={{ contentVisibility: 'auto' }}>
         
         {/* LOADING STATE */}
         {loading && (
@@ -3567,396 +3775,583 @@ export default function AeronaveDetail({
           )
         )}
 
-        {/* --- TAB 3: DIÁRIO DE VOO (HISTÓRICO) --- */}
+        {/* --- TAB 3: DIÁRIO DE BORDO ELETRÔNICO (RBAC 91) --- */}
         {!loading && activeTab === 'voos' && (
-          isVooFormOpen ? (
-            <div className="bg-slate-900 rounded-2xl border border-slate-700/60 shadow-2xl p-6 sm:p-8 space-y-6 w-full max-w-3xl mx-auto animate-fade-in">
-              <div className="flex justify-between items-center pb-4 border-b border-slate-850">
-                <div>
-                  <h3 className="text-base font-display font-bold text-white tracking-tight flex items-center gap-2">
-                    <Activity className="w-5 h-5 text-sky-400" />
-                    Registrar Novo Voo no Diário de Bordo
-                  </h3>
-                  <p className="text-xs text-slate-400 mt-0.5">Adicione os dados da etapa do voo. A duração decimal é calculada automaticamente entre Partida e Corte.</p>
-                </div>
-                <button
-                  onClick={() => setIsVooFormOpen(false)}
-                  className="px-3.5 py-1.5 text-xs font-semibold text-slate-400 hover:text-white hover:bg-slate-800 rounded-xl transition-all cursor-pointer border border-slate-800"
-                >
-                  ✕ Voltar
-                </button>
+          <div className="space-y-4 sm:space-y-5">
+            {/* Cabeçalho & Termo de Abertura Compacto */}
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+              <div className="space-y-1">
+                <h3 className="text-base font-display font-bold text-white tracking-tight">
+                  Diário de Bordo Eletrônico · RBAC 91
+                </h3>
+                <p className="text-xs text-slate-400 leading-relaxed">
+                  {aeronave.matricula} · {aeronave.fabricante} {aeronave.modelo}
+                  {aeronave.numeroSerie ? ` · S/N ${aeronave.numeroSerie}` : ''} · Operador: {cliente.nome}
+                </p>
               </div>
-
-              {vooFormError && (
-                <div className="p-3.5 rounded-xl bg-red-500/10 border border-red-500/30 text-xs text-red-300 font-medium">
-                  {vooFormError}
-                </div>
-              )}
-
-              <form onSubmit={handleAddVoo} className="space-y-6">
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-5">
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-400 mb-1.5">Data do Voo *</label>
-                    <input
-                      type="date"
-                      required
-                      value={vooData}
-                      onChange={(e) => setVooData(e.target.value)}
-                      className="w-full bg-slate-1000 border border-slate-700 rounded-xl px-4 py-3 text-sm focus:outline-none focus:border-sky-500 text-slate-100 transition-colors"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-400 mb-1.5">De (4 caracteres) *</label>
-                    <input
-                      type="text"
-                      required
-                      minLength={4}
-                      maxLength={4}
-                      value={vooDe}
-                      onChange={(e) => setVooDe(e.target.value.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 4))}
-                      placeholder="Ex: SBSP"
-                      className="w-full bg-slate-1000 border border-slate-700 rounded-xl px-4 py-3 text-sm focus:outline-none focus:border-sky-500 text-slate-100 font-mono uppercase tracking-wider transition-colors"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-400 mb-1.5">Para (4 caracteres) *</label>
-                    <input
-                      type="text"
-                      required
-                      minLength={4}
-                      maxLength={4}
-                      value={vooPara}
-                      onChange={(e) => setVooPara(e.target.value.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 4))}
-                      placeholder="Ex: SBGL"
-                      className="w-full bg-slate-1000 border border-slate-700 rounded-xl px-4 py-3 text-sm focus:outline-none focus:border-sky-500 text-slate-100 font-mono uppercase tracking-wider transition-colors"
-                    />
-                  </div>
-                </div>
-
-                <div className="bg-slate-950/50 p-5 rounded-xl space-y-4 border border-slate-800">
-                  <p className="text-[10px] uppercase font-bold tracking-widest text-sky-400 font-mono">Horários da Etapa (HH:MM)</p>
-                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-4 items-end">
-                    <div>
-                      <label className="block text-xs font-semibold text-slate-400 mb-1.5">Partida *</label>
-                      <input
-                        type="text"
-                        required
-                        inputMode="numeric"
-                        maxLength={5}
-                        pattern="^([01]\d|2[0-3]):([0-5]\d)$"
-                        value={vooPartida}
-                        onChange={(e) => setVooPartida(formatTimeHHMM(e.target.value))}
-                        placeholder="HH:MM"
-                        className="w-full bg-slate-1000 border border-slate-700 rounded-xl px-3.5 py-3 text-sm focus:outline-none focus:border-sky-500 text-slate-100 font-mono text-center transition-colors"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-xs font-semibold text-slate-400 mb-1.5">Decolagem *</label>
-                      <input
-                        type="text"
-                        required
-                        inputMode="numeric"
-                        maxLength={5}
-                        pattern="^([01]\d|2[0-3]):([0-5]\d)$"
-                        value={vooDecolagem}
-                        onChange={(e) => setVooDecolagem(formatTimeHHMM(e.target.value))}
-                        placeholder="HH:MM"
-                        className="w-full bg-slate-1000 border border-slate-700 rounded-xl px-3.5 py-3 text-sm focus:outline-none focus:border-sky-500 text-slate-100 font-mono text-center transition-colors"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-xs font-semibold text-slate-400 mb-1.5">Pouso *</label>
-                      <input
-                        type="text"
-                        required
-                        inputMode="numeric"
-                        maxLength={5}
-                        pattern="^([01]\d|2[0-3]):([0-5]\d)$"
-                        value={vooPouso}
-                        onChange={(e) => setVooPouso(formatTimeHHMM(e.target.value))}
-                        placeholder="HH:MM"
-                        className="w-full bg-slate-1000 border border-slate-700 rounded-xl px-3.5 py-3 text-sm focus:outline-none focus:border-sky-500 text-slate-100 font-mono text-center transition-colors"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-xs font-semibold text-slate-400 mb-1.5">Corte *</label>
-                      <input
-                        type="text"
-                        required
-                        inputMode="numeric"
-                        maxLength={5}
-                        pattern="^([01]\d|2[0-3]):([0-5]\d)$"
-                        value={vooCorte}
-                        onChange={(e) => setVooCorte(formatTimeHHMM(e.target.value))}
-                        placeholder="HH:MM"
-                        className="w-full bg-slate-1000 border border-slate-700 rounded-xl px-3.5 py-3 text-sm focus:outline-none focus:border-sky-500 text-slate-100 font-mono text-center transition-colors"
-                      />
-                    </div>
-                    <div className="col-span-2 sm:col-span-1">
-                      <label className="block text-xs font-semibold text-sky-400 mb-1.5">Duração (Hs Dec.)</label>
-                      <input
-                        type="text"
-                        readOnly
-                        value={vooHorasCalculado > 0 ? vooHorasCalculado.toFixed(2) : '0.00'}
-                        className="w-full bg-slate-900 border border-sky-500/40 rounded-xl px-3.5 py-3 text-sm text-sky-400 font-extrabold font-mono text-center cursor-default"
-                        title="Calculado automaticamente entre Partida e Corte em horas decimais"
-                      />
-                    </div>
-                  </div>
-                  <span className="text-[10px] text-slate-500 block">
-                    Duração de voo calculada automaticamente em horas decimais a partir dos campos Partida e Corte.
-                  </span>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-4 gap-5">
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-400 mb-1.5">PAX (Número)</label>
-                    <input
-                      type="text"
-                      inputMode="numeric"
-                      value={vooPax}
-                      onChange={(e) => setVooPax(e.target.value.replace(/\D/g, ''))}
-                      placeholder="Ex: 2"
-                      className="w-full bg-slate-1000 border border-slate-700 rounded-xl px-4 py-3 text-sm focus:outline-none focus:border-sky-500 text-slate-100 font-mono transition-colors"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-400 mb-1.5">P/C (Número)</label>
-                    <input
-                      type="text"
-                      inputMode="numeric"
-                      value={vooPc}
-                      onChange={(e) => setVooPc(e.target.value.replace(/\D/g, ''))}
-                      placeholder="Ex: 1"
-                      className="w-full bg-slate-1000 border border-slate-700 rounded-xl px-4 py-3 text-sm focus:outline-none focus:border-sky-500 text-slate-100 font-mono transition-colors"
-                    />
-                  </div>
-                  <div className="sm:col-span-2">
-                    <label className="block text-xs font-semibold text-slate-400 mb-1.5">CANAC (6 números) *</label>
-                    <input
-                      type="text"
-                      required
-                      inputMode="numeric"
-                      minLength={6}
-                      maxLength={6}
-                      pattern="\d{6}"
-                      value={vooCanac}
-                      onChange={(e) => setVooCanac(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                      placeholder="Ex: 123456"
-                      className="w-full bg-slate-1000 border border-slate-700 rounded-xl px-4 py-3 text-sm focus:outline-none focus:border-sky-500 text-slate-100 font-mono tracking-wider transition-colors"
-                    />
-                  </div>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-semibold text-slate-400 mb-1.5">Piloto em Comando (PIC) *</label>
-                  <input
-                    type="text"
-                    required
-                    value={vooPiloto}
-                    onChange={(e) => setVooPiloto(e.target.value)}
-                    placeholder="Ex: Cmte. Carlos Silva"
-                    className="w-full bg-slate-1000 border border-slate-700 rounded-xl px-4 py-3 text-sm focus:outline-none focus:border-sky-500 text-slate-100 placeholder-slate-605 transition-colors"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs font-semibold text-slate-400 mb-1.5">Ocorrências</label>
-                  <textarea
-                    value={vooDescricao}
-                    onChange={(e) => setVooDescricao(e.target.value)}
-                    placeholder="Registre ocorrências do voo, discrepâncias ou observações..."
-                    rows={4}
-                    className="w-full bg-slate-1000 border border-slate-700 rounded-xl px-4 py-3 text-sm focus:outline-none focus:border-sky-500 text-slate-100 placeholder-slate-605 transition-colors"
-                  ></textarea>
-                </div>
-
-                <div className="pt-5 border-t border-slate-800 flex justify-end gap-3">
-                  <button
-                    type="button"
-                    onClick={() => setIsVooFormOpen(false)}
-                    className="px-5 py-3 text-xs font-medium text-slate-400 hover:text-slate-200 hover:bg-slate-800 rounded-xl transition-all cursor-pointer"
-                  >
-                    Cancelar
-                  </button>
-                  <button
-                    type="submit"
-                    className="px-6 py-3 text-xs font-bold text-white bg-sky-500 hover:bg-sky-600 rounded-xl transition-colors cursor-pointer shadow-lg shadow-sky-500/10 active:scale-[0.98]"
-                  >
-                    Adicionar ao Diário
-                  </button>
-                </div>
-              </form>
-            </div>
-          ) : (
-            <div className="space-y-6">
-              <div className="flex items-center justify-between">
-                <div>
-                  <h3 className="text-base font-display font-bold text-white tracking-tight">Diário de Bordo / Histórico de Voos</h3>
-                  <p className="text-xs text-slate-400">Registre os voos efetuados. As horas são automaticamente integradas ao contador geral para calcular os alertas de manutenção.</p>
-                </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleOpenPdfMirror}
+                  className="min-h-[44px] inline-flex items-center justify-center gap-1.5 bg-slate-900 hover:bg-slate-800 text-slate-200 border border-slate-700 font-semibold px-3.5 py-2 rounded-xl text-xs transition-colors cursor-pointer"
+                >
+                  <FileCheck2 className="w-4 h-4 text-sky-400" />
+                  Espelho PDF
+                </button>
                 {userRole !== 'oficina' && (
                   <button
+                    type="button"
                     onClick={openNovoVoo}
-                    className="flex items-center gap-1.5 bg-sky-500 hover:bg-sky-600 text-white font-semibold px-3.5 py-2 rounded-xl text-xs transition-colors cursor-pointer shadow-md shadow-sky-500/10"
+                    className="min-h-[44px] inline-flex items-center justify-center gap-1.5 bg-sky-500 hover:bg-sky-600 text-white font-bold px-4 py-2 rounded-xl text-xs transition-colors cursor-pointer shadow-md shadow-sky-500/15"
                   >
                     <Plus className="w-4 h-4" />
-                    Registrar Novo Voo
+                    Lançar Voo
                   </button>
                 )}
               </div>
+            </div>
 
-              {vooListNotice && (
-                <div
-                  className={`flex items-start justify-between gap-3 rounded-xl px-4 py-3 text-xs border ${
-                    vooListNotice.type === 'warning'
-                      ? 'bg-amber-950/40 border-amber-500/35 text-amber-200'
-                      : 'bg-sky-950/45 border-sky-500/35 text-sky-200'
-                  }`}
+            {vooListNotice && (
+              <div
+                className={`flex items-start justify-between gap-3 rounded-xl px-4 py-3 text-xs border ${
+                  vooListNotice.type === 'warning'
+                    ? 'bg-amber-950/40 border-amber-500/35 text-amber-200'
+                    : vooListNotice.type === 'success'
+                    ? 'bg-emerald-950/40 border-emerald-500/35 text-emerald-200'
+                    : 'bg-sky-950/45 border-sky-500/35 text-sky-200'
+                }`}
+              >
+                <span>{vooListNotice.text}</span>
+                <button
+                  type="button"
+                  onClick={() => setVooListNotice(null)}
+                  className="text-slate-400 hover:text-white cursor-pointer p-1"
+                  aria-label="Fechar aviso"
                 >
-                  <span>{vooListNotice.text}</span>
-                  <button
-                    type="button"
-                    onClick={() => setVooListNotice(null)}
-                    className="text-slate-400 hover:text-white cursor-pointer"
-                    aria-label="Fechar aviso"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              )}
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
 
-              {isPilotOnly && (
-                <div className="flex flex-wrap items-center justify-between gap-3 bg-amber-500/10 border border-amber-500/30 rounded-2xl px-4 py-3">
-                  <div className="flex items-center gap-3 min-w-0">
-                    <div className="p-2 rounded-xl bg-amber-500/15 border border-amber-500/30 text-amber-300 flex-shrink-0">
-                      <FileText className="w-4 h-4" />
-                    </div>
-                    <div className="min-w-0">
-                      <p className="text-xs font-bold text-amber-200">
-                        Documentos de Porte Obrigatório ({porteObrigatorioCount})
-                      </p>
-                      <p className="text-[11px] text-amber-200/75">
-                        {porteObrigatorioCount > 0
-                          ? 'Consulte a validade dos documentos obrigatórios a bordo e abra os PDFs relacionados.'
-                          : 'Nenhum componente ou inspeção marcado como porte obrigatório até o momento.'}
-                      </p>
-                    </div>
+            {/* Banner de Assinatura em Lote do Operador (Prazo 30 dias RBAC 91) */}
+            {(userRole === 'cliente' || userRole === 'admin') && voosPendentesOperador.length > 0 && (
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-slate-900/70 border border-amber-500/35 rounded-2xl px-4 py-3">
+                <div className="space-y-0.5 min-w-0">
+                  <p className="text-xs font-bold text-amber-200">
+                    {voosPendentesOperador.length} etapa(s) aguardando conferência e assinatura do Operador / Proprietário
+                  </p>
+                  <p className="text-[11px] text-slate-400">
+                    O RBAC 91 exige a assinatura do operador em até 30 dias após o voo.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={batchSigningOperador || !isOnline}
+                  onClick={() => void handleSignOperadorBatch()}
+                  className="min-h-[44px] inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 disabled:opacity-50 text-amber-200 border border-amber-500/40 text-xs font-bold cursor-pointer transition-colors flex-shrink-0"
+                >
+                  <ShieldCheck className="w-4 h-4" />
+                  {batchSigningOperador ? 'Assinando...' : `Assinar ${voosPendentesOperador.length} Pendentes`}
+                </button>
+              </div>
+            )}
+
+            {isPilotOnly && (
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-amber-500/10 border border-amber-500/30 rounded-2xl px-4 py-3">
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="p-2 rounded-xl bg-amber-500/15 border border-amber-500/30 text-amber-300 flex-shrink-0">
+                    <FileText className="w-4 h-4" />
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => setActiveTab('porte')}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border border-amber-500/40 text-xs font-bold cursor-pointer transition-colors flex-shrink-0"
-                  >
-                    <Eye className="w-3.5 h-3.5" />
-                    Abrir Documentos
-                  </button>
+                  <div className="min-w-0">
+                    <p className="text-xs font-bold text-amber-200">
+                      Documentos de Porte Obrigatório ({porteObrigatorioCount})
+                    </p>
+                    <p className="text-[11px] text-amber-200/75">
+                      {porteObrigatorioCount > 0
+                        ? 'Consulte a validade dos documentos obrigatórios a bordo e abra os PDFs relacionados.'
+                        : 'Nenhum componente ou inspeção marcado como porte obrigatório até o momento.'}
+                    </p>
+                  </div>
                 </div>
-              )}
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('porte')}
+                  className="min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border border-amber-500/40 text-xs font-bold cursor-pointer transition-colors flex-shrink-0"
+                >
+                  <Eye className="w-3.5 h-3.5" />
+                  Abrir Documentos
+                </button>
+              </div>
+            )}
 
-              {voos.length === 0 ? (
-                <div className="text-center py-16 border border-dashed border-slate-700/60 bg-slate-900/10 rounded-2xl p-8 text-slate-400 text-xs font-mono">
-                  Nenhum voo registrado no diário de bordo. Adicione registros para atualizar o tempo em serviço.
+            {/* Filtro Segmentado (Inspeção 30 dias / Todos / Pendências) */}
+            <div className="flex overflow-x-auto gap-1.5 p-1 bg-slate-900/70 border border-slate-800 rounded-xl max-w-full sm:w-fit">
+              <button
+                type="button"
+                onClick={() => setVooFilter('30d')}
+                className={`min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap cursor-pointer transition-colors ${
+                  vooFilter === '30d'
+                    ? 'bg-sky-500/20 text-sky-300 border border-sky-500/35'
+                    : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                }`}
+              >
+                Últimos 30 dias ({voosUltimos30.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setVooFilter('todos')}
+                className={`min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap cursor-pointer transition-colors ${
+                  vooFilter === 'todos'
+                    ? 'bg-sky-500/20 text-sky-300 border border-sky-500/35'
+                    : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                }`}
+              >
+                Todos ({voos.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setVooFilter('pendentes')}
+                className={`min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap cursor-pointer transition-colors ${
+                  vooFilter === 'pendentes'
+                    ? 'bg-amber-500/20 text-amber-300 border border-amber-500/35'
+                    : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                }`}
+              >
+                Pend. Operador ({voosPendentesOperador.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setVooFilter('discrepancias')}
+                className={`min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap cursor-pointer transition-colors ${
+                  vooFilter === 'discrepancias'
+                    ? 'bg-red-500/20 text-red-300 border border-red-500/35'
+                    : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                }`}
+              >
+                Panes / Técnica ({voosDiscrepancias.length})
+              </button>
+            </div>
+
+            {filteredVoos.length === 0 ? (
+              <div className="text-center py-14 border border-dashed border-slate-700/60 bg-slate-900/10 rounded-2xl p-6 text-slate-400 text-xs font-mono">
+                {voos.length === 0
+                  ? 'Nenhum voo registrado no diário de bordo. Registre uma etapa para iniciar a escrituração digital RBAC 91.'
+                  : 'Nenhuma etapa encontrada neste filtro.'}
+              </div>
+            ) : (
+              <>
+                {/* Layout Mobile Empilhado (< 768px) */}
+                <div className="md:hidden space-y-3">
+                  {filteredVoos.map((v) => {
+                    const hasDiscrepancy =
+                      v.discrepanciaStatus === 'com_discrepancias' || Boolean(v.discrepanciaTexto);
+                    const hasCorrective = Boolean(v.acaoCorretivaTexto);
+                    const isSigned = Boolean(v.assinaturaPilotoEm || v.assinaturaOperadorEm);
+                    const prazoOp = getPrazoAssinaturaOperador(v);
+                    const canSignOpThis =
+                      (userRole === 'cliente' || userRole === 'admin') && !v.pendingSync && !v.assinaturaOperadorEm;
+                    const canSignPicThis =
+                      userRole !== 'oficina' && !v.pendingSync && !v.assinaturaPilotoEm;
+
+                    return (
+                      <div
+                        key={`mobile-voo-${v.id}`}
+                        className={`rounded-2xl border p-4 space-y-3 ${
+                          v.pendingSync
+                            ? 'bg-amber-950/15 border-amber-500/35'
+                            : 'bg-slate-900/60 border-slate-700/60'
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="space-y-1 min-w-0">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="text-[11px] font-mono font-bold text-sky-400 tabular-nums">
+                                #{v.numeroSequencial ?? '—'}
+                              </span>
+                              <span className="text-xs font-semibold text-slate-200">
+                                {formatDataBR(v.data)}
+                              </span>
+                              <span className="text-[11px] text-slate-400">
+                                · {getNaturezaLabel(v.naturezaVoo)}
+                              </span>
+                            </div>
+                            <p className="text-base font-extrabold font-mono text-white tracking-wide">
+                              {v.de || '----'} <span className="text-sky-400">→</span> {v.para || '----'}
+                            </p>
+                          </div>
+                          <div className="text-right flex-shrink-0">
+                            <p className="text-base font-black font-mono tabular-nums text-sky-400">
+                              {v.horasVoo.toFixed(2)}h
+                            </p>
+                            <p className="text-[10px] font-mono tabular-nums text-slate-400">
+                              {v.partida || '--:--'}–{v.corte || '--:--'} UTC
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="text-[11px] text-slate-300 font-mono tabular-nums flex flex-wrap gap-x-2.5 gap-y-1">
+                          <span>Dec {v.decolagem || '--:--'}</span>
+                          <span className="text-slate-600">·</span>
+                          <span>Pouso {v.pouso || '--:--'}</span>
+                          <span className="text-slate-600">·</span>
+                          <span>POB {v.pax ?? 0}</span>
+                          <span className="text-slate-600">·</span>
+                          <span>Pousos {v.pc ?? 0}</span>
+                          {v.combustivelTotal && (
+                            <>
+                              <span className="text-slate-600">·</span>
+                              <span>Comb {v.combustivelTotal}</span>
+                            </>
+                          )}
+                        </div>
+
+                        <div className="text-xs text-slate-300 flex flex-wrap items-center gap-x-2 gap-y-1">
+                          <span className="font-medium text-white">
+                            {v.piloto || 'N/D'} ({getFuncaoLabel(v.funcaoPiloto || 'P1')})
+                          </span>
+                          {v.canac && <span className="text-slate-400 font-mono text-[11px]">· CANAC {v.canac}</span>}
+                          {v.segundoTripulanteNome && (
+                            <span className="text-slate-400 text-[11px]">
+                              · {v.segundoTripulanteNome} ({getFuncaoLabel(v.segundoTripulanteFuncao || 'P2')})
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800/80 text-[11px]">
+                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                            <span className={v.assinaturaPilotoEm ? 'text-emerald-300 font-semibold' : 'text-amber-300'}>
+                              {v.assinaturaPilotoEm ? 'PIC Assinado' : 'PIC Pendente'}
+                            </span>
+                            <span className="text-slate-600">·</span>
+                            <span
+                              className={
+                                prazoOp.status === 'assinado'
+                                  ? 'text-emerald-300 font-semibold'
+                                  : prazoOp.status === 'vencido'
+                                  ? 'text-red-300 font-semibold'
+                                  : 'text-amber-300'
+                              }
+                            >
+                              {prazoOp.texto}
+                            </span>
+                          </div>
+                          <span
+                            className={`font-semibold ${
+                              hasDiscrepancy
+                                ? hasCorrective
+                                  ? 'text-emerald-300'
+                                  : 'text-red-300'
+                                : 'text-slate-400'
+                            }`}
+                          >
+                            {hasDiscrepancy
+                              ? hasCorrective
+                                ? 'Pane liberada'
+                                : 'Com discrepância'
+                              : 'Sem discrepâncias'}
+                          </span>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2 pt-1">
+                          <button
+                            type="button"
+                            onClick={() => setDetailVoo(v)}
+                            className="flex-1 min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-100 cursor-pointer"
+                          >
+                            <Eye className="w-4 h-4 text-sky-400" />
+                            Detalhes / Auditoria
+                          </button>
+
+                          {canSignOpThis && (
+                            <button
+                              type="button"
+                              onClick={() => void handleSignOperador(v)}
+                              className="min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-xs font-bold text-emerald-300 cursor-pointer"
+                            >
+                              <ShieldCheck className="w-4 h-4" />
+                              Assinar Op.
+                            </button>
+                          )}
+
+                          {!canSignOpThis && canSignPicThis && (
+                            <button
+                              type="button"
+                              onClick={() => void handleSignPiloto(v)}
+                              className="min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/35 text-xs font-bold text-sky-300 cursor-pointer"
+                            >
+                              <PenTool className="w-4 h-4" />
+                              Assinar PIC
+                            </button>
+                          )}
+
+                          {userRole !== 'oficina' && !v.pendingSync && isSigned && (
+                            <button
+                              type="button"
+                              onClick={() => openRetificarVoo(v)}
+                              className="min-h-[44px] inline-flex items-center justify-center gap-1 px-3 py-2 rounded-xl bg-slate-800/80 hover:bg-slate-700 text-xs font-semibold text-slate-200 cursor-pointer"
+                              title="Retificar etapa com auditoria"
+                            >
+                              <Edit3 className="w-4 h-4 text-amber-300" />
+                              Retificar
+                            </button>
+                          )}
+
+                          {userRole !== 'oficina' && !isSigned && (!isPilotOnly || v.pendingSync) && (
+                            confirmDeleteVooId === v.id ? (
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => void handleDeleteVoo(v)}
+                                  className="min-h-[44px] px-3 py-2 rounded-xl bg-red-500 text-white text-xs font-bold cursor-pointer"
+                                >
+                                  Confirmar
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteVooId(null)}
+                                  className="min-h-[44px] px-2.5 py-2 rounded-xl bg-slate-800 text-slate-300 text-xs cursor-pointer"
+                                >
+                                  Não
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteVooId(v.id)}
+                                className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center text-slate-400 hover:text-red-400 hover:bg-slate-800 rounded-xl cursor-pointer"
+                                title="Excluir etapa não assinada"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            )
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
-              ) : (
-                <div className="overflow-x-auto border border-slate-700/50 rounded-2xl bg-slate-900/30">
+
+                {/* Layout Desktop Tabela (>= 768px) */}
+                <div className="hidden md:block overflow-x-auto border border-slate-700/50 rounded-2xl bg-slate-900/30">
                   <table className="w-full text-left border-collapse text-xs">
                     <thead>
-                      <tr className="bg-slate-800/45 text-slate-400 uppercase text-[10px] font-bold tracking-wider border-b border-slate-705/35">
-                        <th className="p-4">Data</th>
-                        <th className="p-4">De / Para</th>
-                        <th className="p-4">Part. / Dec. / Pouso / Corte</th>
-                        <th className="p-4">PAX / P/C</th>
-                        <th className="p-4">Piloto em Comando / CANAC</th>
-                        <th className="p-4">Duração (Hs)</th>
-                        <th className="p-4">Ocorrências</th>
-                        <th className="p-4 text-right">Ação</th>
+                      <tr className="bg-slate-800/45 text-slate-400 uppercase text-[10px] font-bold tracking-wider border-b border-slate-700/40">
+                        <th className="p-3.5"># / Data / Natureza</th>
+                        <th className="p-3.5">Rota & UTC</th>
+                        <th className="p-3.5">Tempos / Comb / P-C</th>
+                        <th className="p-3.5">Tripulação & Assinaturas</th>
+                        <th className="p-3.5">Parte II (Técnica)</th>
+                        <th className="p-3.5 text-right">Ações</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-800/40 text-slate-300">
-                      {voos.map((v) => (
-                        <tr
-                          key={v.id}
-                          className={`hover:bg-slate-850/40 transition-colors ${v.pendingSync ? 'bg-amber-950/15' : ''}`}
-                          id={`voo-row-${v.id}`}
-                        >
-                          <td className="p-4 font-bold text-white whitespace-nowrap">
-                            <div className="space-y-1">
-                              <span className="flex items-center gap-2">
-                                <Activity className={`w-4 h-4 ${v.pendingSync ? 'text-amber-400' : 'text-sky-400'}`} />
-                                {formatDataBR(v.data)}
-                              </span>
-                              {v.pendingSync && (
-                                <span className="inline-flex items-center gap-1 text-[9px] font-bold uppercase tracking-wider text-amber-300 bg-amber-500/15 border border-amber-500/30 px-2 py-0.5 rounded-md">
-                                  <CloudUpload className="w-3 h-3" />
-                                  Pendente Offline
-                                </span>
-                              )}
-                            </div>
-                          </td>
-                          <td className="p-4 font-mono font-bold text-slate-200 whitespace-nowrap">
-                            {v.de || v.para ? (
-                              <span className="inline-flex items-center gap-1.5 bg-slate-800/70 px-2.5 py-1 rounded-lg border border-slate-700/50">
-                                <span>{v.de || '----'}</span>
-                                <span className="text-sky-400">→</span>
-                                <span>{v.para || '----'}</span>
-                              </span>
-                            ) : '-'}
-                          </td>
-                          <td className="p-4 font-mono text-[11px] text-slate-300 whitespace-nowrap">
-                            {v.partida || v.decolagem || v.pouso || v.corte ? (
-                              <div className="grid grid-cols-2 gap-x-3 gap-y-0.5">
-                                <span>Part: <strong className="text-slate-100">{v.partida || '--:--'}</strong></span>
-                                <span>Dec: <strong className="text-slate-100">{v.decolagem || '--:--'}</strong></span>
-                                <span>Pouso: <strong className="text-slate-100">{v.pouso || '--:--'}</strong></span>
-                                <span>Corte: <strong className="text-slate-100">{v.corte || '--:--'}</strong></span>
+                      {filteredVoos.map((v) => {
+                        const hasDiscrepancy =
+                          v.discrepanciaStatus === 'com_discrepancias' || Boolean(v.discrepanciaTexto);
+                        const hasCorrective = Boolean(v.acaoCorretivaTexto);
+                        const isSigned = Boolean(v.assinaturaPilotoEm || v.assinaturaOperadorEm);
+                        const prazoOp = getPrazoAssinaturaOperador(v);
+                        const canSignOpThis =
+                          (userRole === 'cliente' || userRole === 'admin') && !v.pendingSync && !v.assinaturaOperadorEm;
+                        const canSignPicThis =
+                          userRole !== 'oficina' && !v.pendingSync && !v.assinaturaPilotoEm;
+
+                        return (
+                          <tr
+                            key={v.id}
+                            className={`hover:bg-slate-800/30 transition-colors ${v.pendingSync ? 'bg-amber-950/15' : ''}`}
+                            id={`voo-row-${v.id}`}
+                          >
+                            <td className="p-3.5 whitespace-nowrap align-top">
+                              <div className="space-y-1">
+                                <div className="flex items-center gap-2 font-bold text-white">
+                                  <span className="font-mono text-sky-400 tabular-nums">
+                                    #{v.numeroSequencial ?? '—'}
+                                  </span>
+                                  <span>{formatDataBR(v.data)}</span>
+                                </div>
+                                <div className="text-[11px] text-slate-400">
+                                  {getNaturezaLabel(v.naturezaVoo)}
+                                </div>
+                                {v.pendingSync && (
+                                  <span className="inline-flex items-center gap-1 text-[10px] font-bold text-amber-300">
+                                    <CloudUpload className="w-3 h-3" />
+                                    Pendente Offline
+                                  </span>
+                                )}
                               </div>
-                            ) : '-'}
-                          </td>
-                          <td className="p-4 font-mono text-[11px] whitespace-nowrap">
-                            {v.pax !== undefined || v.pc !== undefined ? (
-                              <div className="space-y-0.5">
-                                <div>PAX: <strong className="text-slate-100">{v.pax ?? 0}</strong></div>
-                                <div>P/C: <strong className="text-slate-100">{v.pc ?? 0}</strong></div>
+                            </td>
+
+                            <td className="p-3.5 whitespace-nowrap align-top font-mono tabular-nums">
+                              <div className="font-bold text-slate-100 text-sm">
+                                {v.de || '----'} <span className="text-sky-400">→</span> {v.para || '----'}
                               </div>
-                            ) : '-'}
-                          </td>
-                          <td className="p-4">
-                            <div className="space-y-0.5">
-                              <span className="flex items-center gap-1.5 font-medium text-slate-200">
-                                <User className="w-3.5 h-3.5 text-slate-500" />
-                                <span>{v.piloto || 'N/D'}</span>
-                              </span>
-                              {v.canac && (
-                                <div className="text-[10px] font-mono text-slate-400 pl-5">
-                                  CANAC: <strong className="text-slate-200">{v.canac}</strong>
+                              <div className="text-[11px] text-slate-400 mt-1">
+                                Part {v.partida || '--:--'} · Dec {v.decolagem || '--:--'}
+                              </div>
+                              <div className="text-[11px] text-slate-400">
+                                Pouso {v.pouso || '--:--'} · Corte {v.corte || '--:--'}
+                              </div>
+                            </td>
+
+                            <td className="p-3.5 whitespace-nowrap align-top font-mono tabular-nums">
+                              <div className="font-black text-sky-400 text-sm">
+                                {v.horasVoo.toFixed(2)} hs
+                              </div>
+                              <div className="text-[10px] text-slate-400 mt-0.5">
+                                Diu {(v.horasDiurno ?? v.horasVoo).toFixed(2)} · Not {(v.horasNoturno ?? 0).toFixed(2)} · IFR {(v.horasIfr ?? 0).toFixed(2)}
+                              </div>
+                              <div className="text-[11px] text-slate-300 mt-1">
+                                POB {v.pax ?? 0} · Pousos {v.pc ?? 0}
+                                {v.combustivelTotal ? ` · ${v.combustivelTotal}` : ''}
+                              </div>
+                            </td>
+
+                            <td className="p-3.5 align-top space-y-1">
+                              <div className="text-slate-100 font-semibold">
+                                {v.piloto || 'N/D'} ({getFuncaoLabel(v.funcaoPiloto || 'P1')})
+                                {v.canac ? ` · ${v.canac}` : ''}
+                              </div>
+                              {v.segundoTripulanteNome && (
+                                <div className="text-[11px] text-slate-400">
+                                  {v.segundoTripulanteNome} ({getFuncaoLabel(v.segundoTripulanteFuncao || 'P2')})
+                                  {v.segundoTripulanteCanac ? ` · ${v.segundoTripulanteCanac}` : ''}
                                 </div>
                               )}
-                            </div>
-                          </td>
-                          <td className="p-4 font-black text-sky-400 text-[13px] font-mono whitespace-nowrap">
-                            {v.horasVoo.toFixed(2)} hs
-                          </td>
-                          <td className="p-4 text-slate-400 font-medium italic max-w-xs">{v.descricao || '-'}</td>
-                          <td className="p-4 text-right">
-                            {userRole !== 'oficina' && (!isPilotOnly || v.pendingSync) && (
-                              <button
-                                onClick={() => void handleDeleteVoo(v.id, v.pendingSync)}
-                                className="p-1.5 text-slate-400 hover:text-red-400 hover:bg-slate-800 rounded-lg transition-colors"
-                                title={v.pendingSync ? 'Remover voo pendente da fila offline' : 'Excluir Diário'}
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
-                            )}
-                          </td>
-                        </tr>
-                      ))}
+                              <div className="text-[11px] flex flex-wrap items-center gap-x-2 gap-y-0.5 pt-0.5">
+                                <span className={v.assinaturaPilotoEm ? 'text-emerald-300 font-semibold' : 'text-amber-300'}>
+                                  {v.assinaturaPilotoEm ? 'PIC Assinado' : 'PIC Pendente'}
+                                </span>
+                                <span className="text-slate-600">·</span>
+                                <span
+                                  className={
+                                    prazoOp.status === 'assinado'
+                                      ? 'text-emerald-300 font-semibold'
+                                      : prazoOp.status === 'vencido'
+                                      ? 'text-red-300 font-semibold'
+                                      : 'text-amber-300'
+                                  }
+                                >
+                                  {prazoOp.texto}
+                                </span>
+                              </div>
+                            </td>
+
+                            <td className="p-3.5 align-top max-w-xs">
+                              {hasDiscrepancy ? (
+                                <div className="space-y-1">
+                                  <span
+                                    className={`text-[11px] font-bold ${
+                                      hasCorrective ? 'text-emerald-300' : 'text-red-300'
+                                    }`}
+                                  >
+                                    {hasCorrective ? 'Discrepância Liberada' : 'Com Discrepância'}
+                                  </span>
+                                  {v.discrepanciaTexto && (
+                                    <p className="text-[11px] text-slate-300 line-clamp-2">
+                                      {v.discrepanciaTexto}
+                                    </p>
+                                  )}
+                                </div>
+                              ) : (
+                                <span className="text-[11px] text-emerald-300/90 font-medium">
+                                  Sem discrepâncias
+                                </span>
+                              )}
+                              {v.descricao && (
+                                <p className="text-[11px] text-slate-400 italic mt-1 line-clamp-2">
+                                  {v.descricao}
+                                </p>
+                              )}
+                            </td>
+
+                            <td className="p-3.5 text-right align-top whitespace-nowrap">
+                              <div className="inline-flex items-center justify-end gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => setDetailVoo(v)}
+                                  className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                  title="Abrir detalhes completos, Parte II e Trilha de Auditoria"
+                                >
+                                  <Eye className="w-3.5 h-3.5 text-sky-400" />
+                                  Detalhes
+                                </button>
+
+                                {canSignOpThis && (
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleSignOperador(v)}
+                                    className="px-2.5 py-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-emerald-300 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                                    title="Assinar etapa como Operador / Proprietário"
+                                  >
+                                    <ShieldCheck className="w-3.5 h-3.5" />
+                                    Assinar Op.
+                                  </button>
+                                )}
+
+                                {canSignPicThis && (
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleSignPiloto(v)}
+                                    className="px-2.5 py-1.5 rounded-lg bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/35 text-sky-300 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                                    title="Assinar etapa como Piloto em Comando (PIC)"
+                                  >
+                                    <PenTool className="w-3.5 h-3.5" />
+                                    PIC
+                                  </button>
+                                )}
+
+                                {userRole !== 'oficina' && !v.pendingSync && (
+                                  <button
+                                    type="button"
+                                    onClick={() => openRetificarVoo(v)}
+                                    className="p-1.5 text-slate-400 hover:text-amber-300 hover:bg-slate-800 rounded-lg cursor-pointer"
+                                    title="Retificar etapa com auditoria"
+                                  >
+                                    <Edit3 className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
+
+                                {userRole !== 'oficina' && !isSigned && (!isPilotOnly || v.pendingSync) && (
+                                  confirmDeleteVooId === v.id ? (
+                                    <div className="inline-flex items-center gap-1">
+                                      <button
+                                        type="button"
+                                        onClick={() => void handleDeleteVoo(v)}
+                                        className="px-2 py-1 rounded bg-red-500 text-white text-[10px] font-bold cursor-pointer"
+                                      >
+                                        Excluir
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => setConfirmDeleteVooId(null)}
+                                        className="px-2 py-1 rounded bg-slate-800 text-slate-300 text-[10px] cursor-pointer"
+                                      >
+                                        Não
+                                      </button>
+                                    </div>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      onClick={() => setConfirmDeleteVooId(v.id)}
+                                      className="p-1.5 text-slate-400 hover:text-red-400 hover:bg-slate-800 rounded-lg cursor-pointer"
+                                      title={v.pendingSync ? 'Remover voo pendente da fila offline' : 'Excluir etapa não assinada'}
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  )
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
-              )}
-            </div>
-          )
+              </>
+            )}
+          </div>
         )}
 
         {/* --- TAB: DOCUMENTOS DE PORTE OBRIGATÓRIO (ACESSO DO PILOTO) --- */}
@@ -5636,6 +6031,33 @@ export default function AeronaveDetail({
           )
         )}
       </div>
+
+      <VooRbac91FormModal
+        open={isVooFormOpen}
+        mode={vooFormMode}
+        aeronave={aeronave}
+        initialVoo={editingVoo}
+        defaultPilotoNome={pilotoUser?.nome || ''}
+        defaultPilotoCanac={pilotoUser?.canac || ''}
+        isOnline={isOnline}
+        onClose={() => setIsVooFormOpen(false)}
+        onSubmitCreate={handleSubmitCreateVoo}
+        onSubmitRectify={handleSubmitRectifyVoo}
+      />
+
+      <VooDetailAuditModal
+        voo={detailVoo}
+        aeronave={aeronave}
+        userRole={userRole}
+        actorNome={actorNomePadrao}
+        actorDocumento={actorDocPadrao}
+        isOnline={isOnline}
+        onClose={() => setDetailVoo(null)}
+        onSignPiloto={handleSignPiloto}
+        onSignOperador={handleSignOperador}
+        onRectify={openRetificarVoo}
+        onResolveDiscrepancia={handleResolveDiscrepancia}
+      />
 
       {/* Modal de Visualização Inline de PDF / Imagem */}
       {pdfPreview && (

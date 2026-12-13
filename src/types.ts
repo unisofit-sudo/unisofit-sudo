@@ -45,6 +45,7 @@ export interface Aeronave {
   modelo: string;
   fabricante: string;
   ano: number;
+  numeroSerie?: string; // Número de Série da aeronave (Termo de Abertura ANAC)
   horasTotais: number; // Horas atuais acumuladas de voo (Célula)
   horasMotor: number; // Horas acumuladas do motor
   horasHelice: number; // Horas acumuladas da hélice
@@ -52,22 +53,61 @@ export interface Aeronave {
   created_at?: string;
 }
 
+export interface VooAuditoriaEntry {
+  id: string;
+  acao: 'criacao' | 'assinatura_piloto' | 'assinatura_operador' | 'retificacao' | 'acao_corretiva';
+  atorNome: string;
+  atorPerfil: 'piloto' | 'cliente' | 'oficina' | 'admin' | 'sistema';
+  atorDocumento?: string;
+  timestamp: string; // ISO UTC
+  motivo?: string;
+  alteracoes?: Record<string, { antes: any; depois: any }>;
+}
+
 export interface HistoricoVoo {
   id: string;
   aeronaveId: string;
+  numeroSequencial?: number;
   data: string; // YYYY-MM-DD
   de?: string; // 4 caracteres (ex: SBSP)
   para?: string; // 4 caracteres (ex: SBGL)
-  partida?: string; // HH:MM
-  decolagem?: string; // HH:MM
-  pouso?: string; // HH:MM
-  corte?: string; // HH:MM
-  pax?: number; // Quantidade de passageiros (número)
-  pc?: number; // P/C (número)
+  partida?: string; // HH:MM UTC
+  decolagem?: string; // HH:MM UTC
+  pouso?: string; // HH:MM UTC
+  corte?: string; // HH:MM UTC
+  pax?: number; // Quantidade de pessoas a bordo (POB / PAX)
+  pc?: number; // Pousos / Ciclos
   canac?: string; // 6 dígitos numéricos
-  horasVoo: number; // Quantas horas durou o voo em decimal, calculado por Partida -> Corte
+  funcaoPiloto?: string; // Ex: P1 (PIC), I1 (Instrutor)
+  horasVoo: number; // Duração total decimal (Partida -> Corte)
+  horasDiurno?: number;
+  horasNoturno?: number;
+  horasIfr?: number;
+  combustivelTotal?: string; // Total de combustível antes da partida
+  cargaTotal?: string; // Carga relevante para P&B (opcional no RBAC 91)
+  naturezaVoo?: 'privado' | 'instrucao' | 'traslado' | 'manutencao' | 'outro';
+  segundoTripulanteNome?: string;
+  segundoTripulanteCanac?: string;
+  segundoTripulanteFuncao?: string;
   piloto: string;
-  descricao: string; // Ocorrências
+  descricao: string; // Ocorrências gerais
+  // Parte II - Situação Técnica
+  discrepanciaStatus?: 'sem_discrepancias' | 'com_discrepancias';
+  discrepanciaTexto?: string;
+  discrepanciaDetectadaPor?: string;
+  acaoCorretivaTexto?: string;
+  acaoCorretivaExecutante?: string;
+  acaoCorretivaData?: string;
+  // Assinaturas (Res. ANAC 773/2025 Art. 10)
+  assinaturaPilotoNome?: string;
+  assinaturaPilotoCanac?: string;
+  assinaturaPilotoEm?: string;
+  assinaturaOperadorNome?: string;
+  assinaturaOperadorPerfil?: string;
+  assinaturaOperadorEm?: string;
+  // Trilha de Auditoria e Retificação (Res. 458/2017)
+  retificado?: boolean;
+  auditoria?: VooAuditoriaEntry[];
   created_at?: string;
   pendingSync?: boolean;
   queuedAt?: string;

@@ -7,6 +7,7 @@ import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import {
   Aeronave,
   AnexoComponente,
+  Caderneta,
   Cliente,
   ComponenteControlado,
   HistoricoVoo,
@@ -17,7 +18,6 @@ import {
   calcularAlerta,
   calcularAlertaInspecao,
   formatDataBR,
-  obterDataHojeISO,
 } from '../utils';
 import {
   AircraftOfflineSyncMeta,
@@ -42,24 +42,34 @@ import {
   getSelectedPorteFilesForInspecao,
   isImageAnexo,
 } from '../utils/porteObrigatorio';
+import {
+  filterVoosUltimos30Dias,
+  generateDiarioRbac91PdfBlob,
+  getFuncaoLabel,
+  getNaturezaLabel,
+} from '../utils/diarioRbac91';
 import { useOnlineStatus } from '../hooks/useOnlineStatus';
 import InlinePdfViewer from './InlinePdfViewer';
+import { VooDetailAuditModal, VooRbac91FormModal } from './DiarioRbac91Modals';
 import {
   AlertTriangle,
   BookOpen,
   CheckCircle2,
   ClipboardCheck,
-  Clock,
   CloudOff,
   CloudUpload,
   Download,
+  Edit3,
   ExternalLink,
   Eye,
+  FileCheck2,
   FileText,
-  Gauge,
   HardDriveDownload,
+  History,
+  PenTool,
   Plane,
   Plus,
+  Printer,
   RefreshCw,
   Trash2,
   Wifi,
@@ -76,6 +86,7 @@ interface PilotMobileViewProps {
 }
 
 type PilotTab = 'voos' | 'porte' | 'offline';
+type PilotVooFilter = '30d' | 'todos' | 'discrepancias';
 
 export default function PilotMobileView({
   aeronave,
@@ -85,11 +96,13 @@ export default function PilotMobileView({
 }: PilotMobileViewProps) {
   const { isOnline, isSyncing, triggerSync } = useOnlineStatus();
   const [activeTab, setActiveTab] = useState<PilotTab>('voos');
+  const [vooFilter, setVooFilter] = useState<PilotVooFilter>('30d');
 
   const [componentes, setComponentes] = useState<ComponenteControlado[]>([]);
   const [inspecoes, setInspecoes] = useState<InspecaoPeriodica[]>([]);
   const [voos, setVoos] = useState<HistoricoVoo[]>([]);
   const [revisoes, setRevisoes] = useState<RevisaoLaudo[]>([]);
+  const [cadernetas, setCadernetas] = useState<Caderneta[]>([]);
   const [loading, setLoading] = useState(true);
 
   const [cachedFilesMap, setCachedFilesMap] = useState<Record<string, OfflineFileRecord>>({});
@@ -98,22 +111,12 @@ export default function PilotMobileView({
   const [downloadProgress, setDownloadProgress] = useState<OfflinePackageProgress | null>(null);
   const [downloadingUrl, setDownloadingUrl] = useState<string | null>(null);
 
-  // Formulário de lançamento de voo
+  // Modais do Diário de Bordo RBAC 91
   const [isVooFormOpen, setIsVooFormOpen] = useState(false);
-  const [vooData, setVooData] = useState(obterDataHojeISO());
-  const [vooDe, setVooDe] = useState('');
-  const [vooPara, setVooPara] = useState('');
-  const [vooPartida, setVooPartida] = useState('');
-  const [vooDecolagem, setVooDecolagem] = useState('');
-  const [vooPouso, setVooPouso] = useState('');
-  const [vooCorte, setVooCorte] = useState('');
-  const [vooPax, setVooPax] = useState('');
-  const [vooPc, setVooPc] = useState('');
-  const [vooPiloto, setVooPiloto] = useState(pilotoUser?.nome || '');
-  const [vooCanac, setVooCanac] = useState(pilotoUser?.canac || '');
-  const [vooDescricao, setVooDescricao] = useState('');
-  const [vooFormError, setVooFormError] = useState('');
-  const [isSavingVoo, setIsSavingVoo] = useState(false);
+  const [vooFormMode, setVooFormMode] = useState<'create' | 'rectify'>('create');
+  const [editingVoo, setEditingVoo] = useState<HistoricoVoo | null>(null);
+  const [detailVoo, setDetailVoo] = useState<HistoricoVoo | null>(null);
+
   const [notice, setNotice] = useState<{ type: 'info' | 'warning' | 'success'; text: string } | null>(
     null
   );
@@ -125,28 +128,6 @@ export default function PilotMobileView({
   const [pdfPreviewBlob, setPdfPreviewBlob] = useState<Blob | null>(null);
   const [pdfPreviewLoading, setPdfPreviewLoading] = useState(false);
   const [pdfPreviewError, setPdfPreviewError] = useState<string | null>(null);
-
-  const formatTimeHHMM = (raw: string): string => {
-    const digits = raw.replace(/\D/g, '').slice(0, 4);
-    if (digits.length <= 2) return digits;
-    return `${digits.slice(0, 2)}:${digits.slice(2)}`;
-  };
-
-  const isValidHHMM = (val: string): boolean => /^([01]\d|2[0-3]):([0-5]\d)$/.test(val);
-
-  const calcularDuracaoDecimal = (partida: string, corte: string): number => {
-    if (!isValidHHMM(partida) || !isValidHHMM(corte)) return 0;
-    const [pH, pM] = partida.split(':').map(Number);
-    const [cH, cM] = corte.split(':').map(Number);
-    const startMin = pH * 60 + pM;
-    let endMin = cH * 60 + cM;
-    if (endMin < startMin) {
-      endMin += 24 * 60;
-    }
-    return Number(((endMin - startMin) / 60).toFixed(2));
-  };
-
-  const vooHorasCalculado = calcularDuracaoDecimal(vooPartida, vooCorte);
 
   const refreshCachedFilesInfo = useCallback(async () => {
     const [records, meta] = await Promise.all([
@@ -175,6 +156,7 @@ export default function PilotMobileView({
         const onlyPending = pendingOrdered.filter((p) => !serverIds.has(p.id));
         setVoos([...onlyPending, ...cached.voos]);
         setRevisoes(cached.revisoes);
+        if (cached.cadernetas) setCadernetas(cached.cadernetas);
       } else {
         setVoos(pendingOrdered);
       }
@@ -188,11 +170,12 @@ export default function PilotMobileView({
     }
 
     try {
-      const [compRes, inspRes, voosRes, revRes] = await Promise.all([
+      const [compRes, inspRes, voosRes, revRes, cadRes] = await Promise.all([
         fetch(`/api/componentes?aeronaveId=${aeronave.id}`),
         fetch(`/api/inspecoes-periodicas?aeronaveId=${aeronave.id}`),
         fetch(`/api/historico?aeronaveId=${aeronave.id}`),
         fetch(`/api/revisoes?aeronaveId=${aeronave.id}`),
+        fetch(`/api/cadernetas?aeronaveId=${aeronave.id}`),
       ]);
 
       const isJsonOk = (res: Response) =>
@@ -205,20 +188,22 @@ export default function PilotMobileView({
           voosRes.json(),
           revRes.json(),
         ]);
+        const existingCache = await getAeronaveDetailCache(aeronave.id);
+        const cadData = isJsonOk(cadRes) ? await cadRes.json() : existingCache?.cadernetas || [];
         setComponentes(compData);
         setInspecoes(inspData);
         const serverIds = new Set((voosData as HistoricoVoo[]).map((v) => v.id));
         const onlyPending = pendingOrdered.filter((p) => !serverIds.has(p.id));
         setVoos([...onlyPending, ...voosData]);
         setRevisoes(revData);
+        setCadernetas(cadData);
 
-        const existingCache = await getAeronaveDetailCache(aeronave.id);
         await saveAeronaveDetailCache(aeronave.id, {
           componentes: compData,
           inspecoes: inspData,
           voos: voosData,
           revisoes: revData,
-          cadernetas: existingCache?.cadernetas || [],
+          cadernetas: cadData,
         });
       } else {
         await applyOfflineFallback();
@@ -300,7 +285,7 @@ export default function PilotMobileView({
     };
   }, [fetchData, refreshCachedFilesInfo]);
 
-  // Resolve PDF / Imagem do cache local (IndexedDB) ou baixa sob demanda
+  // Resolve PDF / Imagem do cache local (IndexedDB), blob gerado ou baixa sob demanda
   useEffect(() => {
     if (!pdfPreview) {
       setPdfPreviewUrl(null);
@@ -308,6 +293,19 @@ export default function PilotMobileView({
       setPdfPreviewError(null);
       setPdfPreviewLoading(false);
       return;
+    }
+
+    if (pdfPreview.dados.startsWith('blob:')) {
+      setPdfPreviewUrl(pdfPreview.dados);
+      setPdfPreviewError(null);
+      setPdfPreviewLoading(false);
+      return () => {
+        try {
+          URL.revokeObjectURL(pdfPreview.dados);
+        } catch {
+          // ignore
+        }
+      };
     }
 
     let cancelled = false;
@@ -371,106 +369,53 @@ export default function PilotMobileView({
     [voos]
   );
 
+  const voosUltimos30 = useMemo(() => filterVoosUltimos30Dias(voos), [voos]);
+  const voosDiscrepancias = useMemo(
+    () => voos.filter((v) => v.discrepanciaStatus === 'com_discrepancias' || Boolean(v.discrepanciaTexto)),
+    [voos]
+  );
+  const filteredVoos = useMemo(() => {
+    if (vooFilter === '30d') return voosUltimos30;
+    if (vooFilter === 'discrepancias') return voosDiscrepancias;
+    return voos;
+  }, [vooFilter, voosUltimos30, voosDiscrepancias]);
+
+  useEffect(() => {
+    if (!detailVoo) return;
+    const latest = voos.find((v) => v.id === detailVoo.id);
+    if (latest) setDetailVoo(latest);
+  }, [voos, detailVoo]);
+
   const openNovoVoo = () => {
-    setVooData(obterDataHojeISO());
-    setVooDe('');
-    setVooPara('');
-    setVooPartida('');
-    setVooDecolagem('');
-    setVooPouso('');
-    setVooCorte('');
-    setVooPax('');
-    setVooPc('');
-    setVooPiloto(pilotoUser?.nome || '');
-    setVooCanac(pilotoUser?.canac || '');
-    setVooDescricao('');
-    setVooFormError('');
+    setVooFormMode('create');
+    setEditingVoo(null);
     setIsVooFormOpen(true);
   };
 
-  const handleAddVoo = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (isSavingVoo) return;
-    setVooFormError('');
+  const openRetificarVoo = (v: HistoricoVoo) => {
+    setDetailVoo(null);
+    setVooFormMode('rectify');
+    setEditingVoo(v);
+    setIsVooFormOpen(true);
+  };
 
-    const deClean = vooDe.trim().toUpperCase();
-    const paraClean = vooPara.trim().toUpperCase();
-
-    if (deClean.length !== 4 || paraClean.length !== 4) {
-      setVooFormError('Os campos "De" e "Para" devem conter exatamente 4 letras (ex: SBSP).');
-      return;
-    }
-
-    if (
-      !isValidHHMM(vooPartida) ||
-      !isValidHHMM(vooDecolagem) ||
-      !isValidHHMM(vooPouso) ||
-      !isValidHHMM(vooCorte)
-    ) {
-      setVooFormError('Preencha Partida, Decolagem, Pouso e Corte no formato HH:MM.');
-      return;
-    }
-
-    if (vooCanac.trim() && vooCanac.trim().length !== 6) {
-      setVooFormError('O campo CANAC deve conter exatamente 6 números.');
-      return;
-    }
-
-    const duracaoDecimal = calcularDuracaoDecimal(vooPartida, vooCorte);
-    if (duracaoDecimal <= 0) {
-      setVooFormError('A duração entre Partida e Corte deve ser maior que 0.');
-      return;
-    }
-
-    const vooPayload: HistoricoVoo = {
-      id: `voo_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-      aeronaveId: aeronave.id,
-      data: vooData,
-      de: deClean,
-      para: paraClean,
-      partida: vooPartida,
-      decolagem: vooDecolagem,
-      pouso: vooPouso,
-      corte: vooCorte,
-      pax: vooPax !== '' ? Number(vooPax) : 0,
-      pc: vooPc !== '' ? Number(vooPc) : 0,
-      canac: vooCanac.trim() || undefined,
-      horasVoo: duracaoDecimal,
-      piloto: vooPiloto.trim(),
-      descricao: vooDescricao.trim(),
-    };
-
-    const finishSuccess = (msg?: { type: 'info' | 'warning' | 'success'; text: string }) => {
-      setIsVooFormOpen(false);
-      setVooDe('');
-      setVooPara('');
-      setVooPartida('');
-      setVooDecolagem('');
-      setVooPouso('');
-      setVooCorte('');
-      setVooPax('');
-      setVooPc('');
-      setVooDescricao('');
-      if (msg) setNotice(msg);
-      onRefreshAeronave();
-      void fetchData();
-    };
-
+  const handleSubmitCreateVoo = async (vooPayload: HistoricoVoo): Promise<string | null> => {
     const saveOffline = async () => {
       await queuePendingVoo(vooPayload);
-      finishSuccess({
+      setNotice({
         type: 'info',
-        text: `Voo salvo no celular (${duracaoDecimal.toFixed(
+        text: `Etapa salva no celular (${vooPayload.horasVoo.toFixed(
           2
-        )} hs). Ficará guardado aqui e será enviado automaticamente assim que houver internet.`,
+        )} hs). Ficará guardada aqui e será enviada automaticamente assim que houver internet.`,
       });
+      onRefreshAeronave();
+      void fetchData();
+      return null;
     };
 
-    setIsSavingVoo(true);
     try {
       if (typeof navigator !== 'undefined' && !navigator.onLine) {
-        await saveOffline();
-        return;
+        return await saveOffline();
       }
 
       const response = await fetch('/api/historico', {
@@ -480,23 +425,140 @@ export default function PilotMobileView({
       });
 
       if (response.ok) {
-        finishSuccess({
+        setNotice({
           type: 'success',
-          text: `Voo ${deClean} → ${paraClean} (${duracaoDecimal.toFixed(
+          text: `Etapa ${vooPayload.de} → ${vooPayload.para} (${vooPayload.horasVoo.toFixed(
             2
-          )} hs) registrado e enviado ao sistema!`,
+          )} hs) registrada no Diário RBAC 91!`,
         });
-      } else if (response.status >= 500) {
-        await saveOffline();
+        onRefreshAeronave();
+        void fetchData();
+        return null;
+      }
+      if (response.status >= 500) {
+        return await saveOffline();
+      }
+      const errData = await response.json().catch(() => null);
+      return errData?.error || 'Não foi possível registrar a etapa.';
+    } catch {
+      return await saveOffline();
+    }
+  };
+
+  const handleSubmitRectifyVoo = async (
+    vooId: string,
+    updates: Partial<HistoricoVoo> & { motivo: string }
+  ): Promise<string | null> => {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      return 'Conecte-se à internet para registrar uma retificação oficial.';
+    }
+    try {
+      const response = await fetch(`/api/historico/${vooId}/retificar`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...updates,
+          actor: {
+            nome: pilotoUser?.nome || updates.piloto || 'Piloto',
+            perfil: 'piloto',
+            documento: pilotoUser?.canac ? `ANAC ${pilotoUser.canac}` : undefined,
+          },
+        }),
+      });
+      if (response.ok) {
+        setNotice({
+          type: 'success',
+          text: 'Etapa retificada com registro na trilha de auditoria.',
+        });
+        onRefreshAeronave();
+        void fetchData();
+        return null;
+      }
+      const errData = await response.json().catch(() => null);
+      return errData?.error || 'Não foi possível retificar a etapa.';
+    } catch {
+      return 'Falha de conexão ao tentar retificar a etapa.';
+    }
+  };
+
+  const handleSignPiloto = async (voo: HistoricoVoo) => {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setNotice({
+        type: 'warning',
+        text: 'Conecte-se à internet para assinar uma etapa já sincronizada.',
+      });
+      return;
+    }
+    try {
+      const res = await fetch(`/api/historico/${voo.id}/assinar-piloto`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          nome: pilotoUser?.nome || voo.piloto,
+          canac: pilotoUser?.canac || voo.canac,
+        }),
+      });
+      if (res.ok) {
+        setNotice({ type: 'success', text: 'Etapa assinada pelo Piloto em Comando (PIC).' });
+        void fetchData();
       } else {
-        const errData = await response.json().catch(() => null);
-        setVooFormError(errData?.error || 'Não foi possível registrar o voo.');
+        const err = await res.json().catch(() => null);
+        setNotice({ type: 'warning', text: err?.error || 'Não foi possível assinar a etapa.' });
       }
     } catch {
-      await saveOffline();
-    } finally {
-      setIsSavingVoo(false);
+      setNotice({ type: 'warning', text: 'Falha de conexão ao assinar etapa.' });
     }
+  };
+
+  const handleResolveDiscrepancia = async (
+    voo: HistoricoVoo,
+    payload: { texto: string; executante: string; data: string }
+  ): Promise<string | null> => {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      return 'Conecte-se à internet para salvar a ação corretiva.';
+    }
+    try {
+      const res = await fetch(`/api/historico/${voo.id}/acao-corretiva`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...payload,
+          actor: {
+            nome: pilotoUser?.nome || payload.executante,
+            perfil: 'piloto',
+            documento: pilotoUser?.canac ? `ANAC ${pilotoUser.canac}` : undefined,
+          },
+        }),
+      });
+      if (res.ok) {
+        setNotice({ type: 'success', text: 'Ação corretiva registrada na Parte II.' });
+        void fetchData();
+        return null;
+      }
+      const err = await res.json().catch(() => null);
+      return err?.error || 'Não foi possível registrar a ação corretiva.';
+    } catch {
+      return 'Falha de conexão ao registrar ação corretiva.';
+    }
+  };
+
+  const handleOpenPdfMirror = () => {
+    const scopeLabel =
+      vooFilter === '30d'
+        ? 'Últimos 30 dias (Art. 7º)'
+        : vooFilter === 'discrepancias'
+        ? 'Discrepâncias Técnicas'
+        : 'Histórico Completo';
+    const { blob, fileName } = generateDiarioRbac91PdfBlob({
+      aeronave,
+      cliente,
+      voos: filteredVoos,
+      cadernetas,
+      escopoLabel: scopeLabel,
+    });
+    const objUrl = URL.createObjectURL(blob);
+    setPdfPreviewBlob(blob);
+    setPdfPreview({ nome: fileName, dados: objUrl });
   };
 
   const handleDeleteVoo = async (voo: HistoricoVoo) => {
@@ -505,17 +567,26 @@ export default function PilotMobileView({
       setConfirmDeleteId(null);
       setNotice({
         type: 'info',
-        text: 'Voo removido da fila offline antes do envio.',
+        text: 'Etapa removida da fila offline antes do envio.',
       });
       onRefreshAeronave();
       void fetchData();
       return;
     }
 
+    if (voo.assinaturaPilotoEm || voo.assinaturaOperadorEm) {
+      setConfirmDeleteId(null);
+      setNotice({
+        type: 'warning',
+        text: 'Etapas assinadas no RBAC 91 não podem ser excluídas. Use "Retificar" nos detalhes.',
+      });
+      return;
+    }
+
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
       setNotice({
         type: 'warning',
-        text: 'Conecte-se à internet para excluir um voo já sincronizado no sistema.',
+        text: 'Conecte-se à internet para excluir uma etapa já sincronizada.',
       });
       setConfirmDeleteId(null);
       return;
@@ -527,11 +598,15 @@ export default function PilotMobileView({
         setConfirmDeleteId(null);
         onRefreshAeronave();
         void fetchData();
+      } else {
+        const err = await res.json().catch(() => null);
+        setConfirmDeleteId(null);
+        setNotice({ type: 'warning', text: err?.error || 'Exclusão bloqueada.' });
       }
     } catch {
       setNotice({
         type: 'warning',
-        text: 'Falha de conexão ao tentar excluir voo.',
+        text: 'Falha de conexão ao tentar excluir etapa.',
       });
     }
   };
@@ -699,17 +774,65 @@ export default function PilotMobileView({
         </div>
       )}
 
-      {/* ABA 1: DIÁRIO DE BORDO */}
+      {/* ABA 1: DIÁRIO DE BORDO RBAC 91 */}
       {!loading && activeTab === 'voos' && (
         <div className="space-y-4">
-          <button
-            type="button"
-            onClick={openNovoVoo}
-            className="w-full py-3.5 px-4 rounded-2xl bg-gradient-to-r from-sky-500 to-blue-600 hover:from-sky-400 hover:to-blue-500 active:scale-[0.99] text-white font-bold text-sm flex items-center justify-center gap-2 shadow-lg shadow-sky-500/20 transition-all cursor-pointer"
-          >
-            <Plus className="w-5 h-5" />
-            Lançar Novo Voo no Diário
-          </button>
+          <div className="flex items-stretch gap-2">
+            <button
+              type="button"
+              onClick={openNovoVoo}
+              className="flex-1 min-h-[48px] py-3 px-4 rounded-2xl bg-gradient-to-r from-sky-500 to-blue-600 hover:from-sky-400 hover:to-blue-500 active:scale-[0.99] text-white font-bold text-sm flex items-center justify-center gap-2 shadow-lg shadow-sky-500/20 transition-all cursor-pointer"
+            >
+              <Plus className="w-5 h-5 flex-shrink-0" />
+              <span>Lançar Voo</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleOpenPdfMirror}
+              className="min-h-[48px] px-3.5 rounded-2xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-100 font-semibold text-xs flex items-center justify-center gap-1.5 cursor-pointer flex-shrink-0"
+              title="Gerar espelho em PDF do Diário de Bordo RBAC 91"
+            >
+              <Printer className="w-4 h-4 text-sky-400" />
+              <span>PDF</span>
+            </button>
+          </div>
+
+          {/* Filtro rápido de escopo (Últimos 30 dias Art. 7º / Todos / Discrepâncias) */}
+          <div className="grid grid-cols-3 gap-1 p-1 bg-slate-900 border border-slate-800 rounded-xl">
+            <button
+              type="button"
+              onClick={() => setVooFilter('30d')}
+              className={`min-h-[40px] rounded-lg px-2 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
+                vooFilter === '30d'
+                  ? 'bg-sky-500/20 text-sky-300 border border-sky-500/35'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              30 dias ({voosUltimos30.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setVooFilter('todos')}
+              className={`min-h-[40px] rounded-lg px-2 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
+                vooFilter === 'todos'
+                  ? 'bg-sky-500/20 text-sky-300 border border-sky-500/35'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              Todos ({voos.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setVooFilter('discrepancias')}
+              className={`min-h-[40px] rounded-lg px-2 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
+                vooFilter === 'discrepancias'
+                  ? 'bg-red-500/20 text-red-300 border border-red-500/35'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              Panes ({voosDiscrepancias.length})
+            </button>
+          </div>
 
           {pendingVoosAircraft.length > 0 && (
             <div className="bg-amber-950/30 border border-amber-500/35 rounded-2xl p-3.5 space-y-2">
@@ -719,8 +842,8 @@ export default function PilotMobileView({
                   <span>
                     {pendingVoosAircraft.length}{' '}
                     {pendingVoosAircraft.length === 1
-                      ? 'voo aguardando internet'
-                      : 'voos aguardando internet'}
+                      ? 'etapa aguardando internet'
+                      : 'etapas aguardando internet'}
                   </span>
                 </div>
                 {isOnline && (
@@ -728,120 +851,239 @@ export default function PilotMobileView({
                     type="button"
                     onClick={() => void triggerSync()}
                     disabled={isSyncing}
-                    className="px-2.5 py-1 rounded-lg bg-amber-500 hover:bg-amber-600 text-slate-950 font-extrabold text-[10px] cursor-pointer"
+                    className="min-h-[36px] px-3 py-1 rounded-lg bg-amber-500 hover:bg-amber-600 text-slate-950 font-extrabold text-xs cursor-pointer"
                   >
                     {isSyncing ? 'Enviando...' : 'Enviar Agora'}
                   </button>
                 )}
               </div>
               <p className="text-[11px] text-amber-200/80 leading-relaxed">
-                Esses voos estão salvos no seu celular e já somam nas horas da aeronave. Assim que o celular tiver sinal de internet, o envio acontece automaticamente.
+                Salvas localmente com sua assinatura e já somadas nas horas da aeronave. O envio ocorre automaticamente ao reconectar.
               </p>
             </div>
           )}
 
-          {voos.length === 0 ? (
-            <div className="bg-slate-900/50 border border-dashed border-slate-700 rounded-2xl p-8 text-center text-xs text-slate-400">
-              Nenhum voo registrado no Diário de Bordo desta aeronave.
+          {filteredVoos.length === 0 ? (
+            <div className="bg-slate-900/50 border border-dashed border-slate-700 rounded-2xl p-8 text-center space-y-3">
+              <p className="text-xs text-slate-400">
+                {vooFilter === 'discrepancias'
+                  ? 'Nenhuma discrepância técnica registrada nesta aeronave.'
+                  : vooFilter === '30d'
+                  ? 'Nenhuma etapa registrada nos últimos 30 dias.'
+                  : 'Nenhuma etapa registrada no Diário de Bordo.'}
+              </p>
+              {vooFilter !== 'discrepancias' && (
+                <button
+                  type="button"
+                  onClick={openNovoVoo}
+                  className="min-h-[44px] inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-sky-500/15 border border-sky-500/35 text-xs font-bold text-sky-300 cursor-pointer"
+                >
+                  <Plus className="w-4 h-4" />
+                  Registrar Primeira Etapa
+                </button>
+              )}
             </div>
           ) : (
             <div className="space-y-3">
-              {voos.map((v) => (
-                <div
-                  key={v.id}
-                  className={`rounded-2xl border p-4 space-y-2.5 ${
-                    v.pendingSync
-                      ? 'bg-amber-950/20 border-amber-500/40'
-                      : 'bg-slate-900/75 border-slate-800'
-                  }`}
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="space-y-1">
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <span className="font-mono text-xs font-bold text-slate-200">
-                          {formatDataBR(v.data)}
-                        </span>
-                        <span className="font-mono font-extrabold text-xs px-2 py-0.5 rounded-md bg-sky-500/15 text-sky-300 border border-sky-500/25">
-                          {(v.de || '----').toUpperCase()} → {(v.para || '----').toUpperCase()}
-                        </span>
-                        <span className="font-mono font-extrabold text-xs text-emerald-400">
-                          +{Number(v.horasVoo || 0).toFixed(2)}h
-                        </span>
+              {filteredVoos.map((v) => {
+                const hasDiscrepancia =
+                  v.discrepanciaStatus === 'com_discrepancias' || Boolean(v.discrepanciaTexto);
+                const isSignedPic = Boolean(v.assinaturaPilotoEm);
+                const isSignedOp = Boolean(v.assinaturaOperadorEm);
+                const canDeleteUnsigned = !isSignedPic && !isSignedOp;
+
+                return (
+                  <div
+                    key={v.id}
+                    className={`rounded-2xl border p-4 space-y-3 ${
+                      v.pendingSync
+                        ? 'bg-amber-950/20 border-amber-500/40'
+                        : hasDiscrepancia && !v.acaoCorretivaTexto
+                        ? 'bg-red-950/15 border-red-500/35'
+                        : 'bg-slate-900/80 border-slate-800'
+                    }`}
+                  >
+                    {/* Cabeçalho limpo sem excesso de pílulas */}
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="font-mono tabular-nums font-extrabold text-sm text-white">
+                            {(v.de || '----').toUpperCase()} → {(v.para || '----').toUpperCase()}
+                          </span>
+                          <span className="font-mono tabular-nums font-bold text-xs text-emerald-400">
+                            +{Number(v.horasVoo || 0).toFixed(2)}h
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-slate-400 font-mono tabular-nums">
+                          {v.numeroSequencial ? `#${v.numeroSequencial} · ` : ''}
+                          {formatDataBR(v.data)} · {getNaturezaLabel(v.naturezaVoo, true)}
+                          {v.retificado ? ' · Retificado' : ''}
+                        </p>
                       </div>
-                      {v.pendingSync && (
-                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/15 border border-amber-500/35 text-[10px] font-bold text-amber-300">
-                          <CloudOff className="w-3 h-3" />
-                          Salvo no celular • Aguardando internet para enviar
-                        </span>
-                      )}
+
+                      <div className="flex items-center gap-1 flex-shrink-0">
+                        {v.pendingSync && (
+                          <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-300">
+                            <CloudOff className="w-3.5 h-3.5" />
+                            Offline
+                          </span>
+                        )}
+                        {canDeleteUnsigned && (
+                          confirmDeleteId === v.id ? (
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => void handleDeleteVoo(v)}
+                                className="min-h-[36px] px-2.5 py-1 rounded-lg bg-red-600 text-white text-xs font-bold cursor-pointer"
+                              >
+                                Confirmar
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteId(null)}
+                                className="min-h-[36px] px-2.5 py-1 rounded-lg bg-slate-800 text-slate-300 text-xs cursor-pointer"
+                              >
+                                Não
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteId(v.id)}
+                              className="min-h-[40px] min-w-[40px] flex items-center justify-center text-slate-500 hover:text-red-400 rounded-xl hover:bg-slate-800 cursor-pointer"
+                              title="Remover registro não assinado"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          )
+                        )}
+                      </div>
                     </div>
 
-                    {confirmDeleteId === v.id ? (
-                      <div className="flex items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() => void handleDeleteVoo(v)}
-                          className="px-2 py-1 rounded-lg bg-red-600 text-white text-[10px] font-bold cursor-pointer"
-                        >
-                          Confirmar
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setConfirmDeleteId(null)}
-                          className="px-2 py-1 rounded-lg bg-slate-800 text-slate-300 text-[10px] font-semibold cursor-pointer"
-                        >
-                          Não
-                        </button>
+                    {/* Horários UTC */}
+                    <div className="grid grid-cols-4 gap-1.5 bg-slate-950/65 border border-slate-800/80 rounded-xl p-2.5 text-center font-mono tabular-nums text-[11px]">
+                      <div>
+                        <span className="block text-[9px] text-slate-500">PART UTC</span>
+                        <span className="text-slate-100 font-bold">{v.partida || '--:--'}</span>
                       </div>
-                    ) : (
+                      <div>
+                        <span className="block text-[9px] text-slate-500">DEC UTC</span>
+                        <span className="text-slate-100 font-bold">{v.decolagem || '--:--'}</span>
+                      </div>
+                      <div>
+                        <span className="block text-[9px] text-slate-500">POUSO UTC</span>
+                        <span className="text-slate-100 font-bold">{v.pouso || '--:--'}</span>
+                      </div>
+                      <div>
+                        <span className="block text-[9px] text-slate-500">CORTE UTC</span>
+                        <span className="text-slate-100 font-bold">{v.corte || '--:--'}</span>
+                      </div>
+                    </div>
+
+                    {/* Metadados operacionais RBAC 91 sem pílulas */}
+                    <div className="text-[11px] text-slate-300 space-y-1">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span>
+                          {getFuncaoLabel(v.funcaoPiloto)}: <strong>{v.piloto || '-'}</strong>
+                          {v.canac ? (
+                            <span className="font-mono tabular-nums text-slate-400">
+                              {' '}
+                              · ANAC {v.canac}
+                            </span>
+                          ) : (
+                            ''
+                          )}
+                        </span>
+                        <span className="font-mono tabular-nums text-slate-400">
+                          POB {v.pax ?? 0} · P/C {v.pc ?? 0}
+                          {v.combustivelTotal ? ` · Comb. ${v.combustivelTotal}` : ''}
+                        </span>
+                      </div>
+                      <p className="text-slate-400 font-mono tabular-nums">
+                        Diu {Number(v.horasDiurno ?? v.horasVoo ?? 0).toFixed(2)}h · Not{' '}
+                        {Number(v.horasNoturno || 0).toFixed(2)}h · IFR{' '}
+                        {Number(v.horasIfr || 0).toFixed(2)}h
+                        {v.segundoTripulanteNome ? ` · 2º Trip.: ${v.segundoTripulanteNome}` : ''}
+                      </p>
+                    </div>
+
+                    {/* Situação Técnica Parte II & Status de Assinatura */}
+                    <div className="pt-2 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        {hasDiscrepancia ? (
+                          v.acaoCorretivaTexto ? (
+                            <span className="text-emerald-300 inline-flex items-center gap-1">
+                              <CheckCircle2 className="w-3.5 h-3.5 flex-shrink-0" />
+                              Discrepância liberada
+                            </span>
+                          ) : (
+                            <span className="text-red-300 font-semibold inline-flex items-center gap-1">
+                              <AlertTriangle className="w-3.5 h-3.5 flex-shrink-0" />
+                              Pane aberta (Parte II)
+                            </span>
+                          )
+                        ) : (
+                          <span className="text-slate-400 inline-flex items-center gap-1">
+                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 flex-shrink-0" />
+                            Sem discrepâncias
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-2 font-mono text-[11px]">
+                        <span className={isSignedPic ? 'text-emerald-400' : 'text-amber-300'}>
+                          {isSignedPic ? 'PIC Assinado' : 'PIC Pendente'}
+                        </span>
+                        <span className="text-slate-600">·</span>
+                        <span className={isSignedOp ? 'text-emerald-400' : 'text-slate-400'}>
+                          {isSignedOp ? 'Op. OK' : 'Op. Pendente'}
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* Ações de toque >= 44px */}
+                    <div className="grid grid-cols-2 gap-2 pt-1">
                       <button
                         type="button"
-                        onClick={() => setConfirmDeleteId(v.id)}
-                        className="p-1.5 text-slate-500 hover:text-red-400 rounded-lg hover:bg-slate-800 cursor-pointer"
-                        title="Remover registro de voo"
+                        onClick={() => setDetailVoo(v)}
+                        className="min-h-[44px] px-3 py-2 rounded-xl bg-slate-950 hover:bg-slate-800 border border-slate-800 text-xs font-semibold text-slate-200 flex items-center justify-center gap-1.5 cursor-pointer"
                       >
-                        <Trash2 className="w-4 h-4" />
+                        <History className="w-3.5 h-3.5 text-sky-400" />
+                        Detalhes / Auditoria
                       </button>
-                    )}
-                  </div>
 
-                  <div className="grid grid-cols-4 gap-1.5 bg-slate-950/60 border border-slate-800/80 rounded-xl p-2 text-center font-mono text-[11px]">
-                    <div>
-                      <span className="block text-[9px] text-slate-500">PART</span>
-                      <span className="text-slate-200 font-bold">{v.partida || '--:--'}</span>
-                    </div>
-                    <div>
-                      <span className="block text-[9px] text-slate-500">DECOL</span>
-                      <span className="text-slate-200 font-bold">{v.decolagem || '--:--'}</span>
-                    </div>
-                    <div>
-                      <span className="block text-[9px] text-slate-500">POUSO</span>
-                      <span className="text-slate-200 font-bold">{v.pouso || '--:--'}</span>
-                    </div>
-                    <div>
-                      <span className="block text-[9px] text-slate-500">CORTE</span>
-                      <span className="text-slate-200 font-bold">{v.corte || '--:--'}</span>
+                      {!v.pendingSync ? (
+                        !isSignedPic ? (
+                          <button
+                            type="button"
+                            disabled={!isOnline}
+                            onClick={() => void handleSignPiloto(v)}
+                            className="min-h-[44px] px-3 py-2 rounded-xl bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/35 disabled:opacity-40 text-xs font-bold text-sky-300 flex items-center justify-center gap-1.5 cursor-pointer"
+                          >
+                            <PenTool className="w-3.5 h-3.5" />
+                            Assinar (PIC)
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={!isOnline}
+                            onClick={() => openRetificarVoo(v)}
+                            className="min-h-[44px] px-3 py-2 rounded-xl bg-slate-950 hover:bg-slate-800 border border-slate-800 disabled:opacity-40 text-xs font-semibold text-amber-300 flex items-center justify-center gap-1.5 cursor-pointer"
+                          >
+                            <Edit3 className="w-3.5 h-3.5" />
+                            Retificar
+                          </button>
+                        )
+                      ) : (
+                        <div className="min-h-[44px] px-3 py-2 rounded-xl bg-amber-500/10 border border-amber-500/25 text-[11px] font-semibold text-amber-200 flex items-center justify-center gap-1.5">
+                          <FileCheck2 className="w-3.5 h-3.5" />
+                          {isSignedPic ? 'Assinatura salva offline' : 'Aguardando envio'}
+                        </div>
+                      )}
                     </div>
                   </div>
-
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
-                    <span>
-                      PIC: <strong className="text-slate-200">{v.piloto || '-'}</strong>
-                      {v.canac ? ` (ANAC ${v.canac})` : ''}
-                    </span>
-                    <span className="font-mono">
-                      PAX: <strong className="text-slate-200">{v.pax ?? 0}</strong> • P/C:{' '}
-                      <strong className="text-slate-200">{v.pc ?? 0}</strong>
-                    </span>
-                  </div>
-
-                  {v.descricao && (
-                    <p className="text-[11px] text-slate-300 bg-slate-950/50 border border-slate-800/70 rounded-lg px-2.5 py-1.5 leading-relaxed">
-                      {v.descricao}
-                    </p>
-                  )}
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
@@ -1323,248 +1565,31 @@ export default function PilotMobileView({
         </div>
       </nav>
 
-      {/* Modal: Lançar Voo no Diário de Bordo */}
-      {isVooFormOpen && (
-        <div
-          className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm overflow-y-auto flex items-end sm:items-center justify-center p-0 sm:p-4"
-          onClick={() => setIsVooFormOpen(false)}
-        >
-          <div
-            className="w-full max-w-lg bg-slate-900 border border-slate-700 rounded-t-3xl sm:rounded-2xl shadow-2xl overflow-hidden max-h-[92vh] flex flex-col"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="px-5 py-4 bg-slate-800/80 border-b border-slate-700 flex items-center justify-between">
-              <div>
-                <h3 className="font-display font-bold text-white text-base">
-                  Lançar Voo • {aeronave.matricula}
-                </h3>
-                <p className="text-[11px] text-slate-400">
-                  {isOnline
-                    ? 'Será salvo direto no Diário de Bordo'
-                    : 'Sem internet: ficará salvo no aparelho para envio automático'}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setIsVooFormOpen(false)}
-                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-700 cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
+      <VooRbac91FormModal
+        open={isVooFormOpen}
+        mode={vooFormMode}
+        aeronave={aeronave}
+        initialVoo={editingVoo}
+        defaultPilotoNome={pilotoUser?.nome || ''}
+        defaultPilotoCanac={pilotoUser?.canac || ''}
+        isOnline={isOnline}
+        onClose={() => setIsVooFormOpen(false)}
+        onSubmitCreate={handleSubmitCreateVoo}
+        onSubmitRectify={handleSubmitRectifyVoo}
+      />
 
-            <form onSubmit={handleAddVoo} className="p-5 space-y-4 overflow-y-auto">
-              <div className="grid grid-cols-3 gap-3">
-                <div className="col-span-3 sm:col-span-1">
-                  <label className="block text-[11px] font-semibold text-slate-400 mb-1">
-                    Data *
-                  </label>
-                  <input
-                    type="date"
-                    required
-                    value={vooData}
-                    onChange={(e) => setVooData(e.target.value)}
-                    className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-sm text-white focus:outline-none focus:border-sky-500"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11px] font-semibold text-slate-400 mb-1">
-                    De (ICAO) *
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    maxLength={4}
-                    value={vooDe}
-                    onChange={(e) => setVooDe(e.target.value.toUpperCase())}
-                    placeholder="SBSP"
-                    className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-sm font-mono font-bold uppercase text-white focus:outline-none focus:border-sky-500"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11px] font-semibold text-slate-400 mb-1">
-                    Para (ICAO) *
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    maxLength={4}
-                    value={vooPara}
-                    onChange={(e) => setVooPara(e.target.value.toUpperCase())}
-                    placeholder="SBGL"
-                    className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-sm font-mono font-bold uppercase text-white focus:outline-none focus:border-sky-500"
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                <div>
-                  <label className="block text-[11px] font-semibold text-slate-400 mb-1">
-                    Partida *
-                  </label>
-                  <input
-                    type="text"
-                    inputMode="numeric"
-                    required
-                    maxLength={5}
-                    value={vooPartida}
-                    onChange={(e) => setVooPartida(formatTimeHHMM(e.target.value))}
-                    placeholder="08:00"
-                    className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-sm font-mono text-white focus:outline-none focus:border-sky-500"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11px] font-semibold text-slate-400 mb-1">
-                    Decolagem *
-                  </label>
-                  <input
-                    type="text"
-                    inputMode="numeric"
-                    required
-                    maxLength={5}
-                    value={vooDecolagem}
-                    onChange={(e) => setVooDecolagem(formatTimeHHMM(e.target.value))}
-                    placeholder="08:10"
-                    className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-sm font-mono text-white focus:outline-none focus:border-sky-500"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11px] font-semibold text-slate-400 mb-1">
-                    Pouso *
-                  </label>
-                  <input
-                    type="text"
-                    inputMode="numeric"
-                    required
-                    maxLength={5}
-                    value={vooPouso}
-                    onChange={(e) => setVooPouso(formatTimeHHMM(e.target.value))}
-                    placeholder="09:10"
-                    className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-sm font-mono text-white focus:outline-none focus:border-sky-500"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11px] font-semibold text-slate-400 mb-1">
-                    Corte *
-                  </label>
-                  <input
-                    type="text"
-                    inputMode="numeric"
-                    required
-                    maxLength={5}
-                    value={vooCorte}
-                    onChange={(e) => setVooCorte(formatTimeHHMM(e.target.value))}
-                    placeholder="09:20"
-                    className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-sm font-mono text-white focus:outline-none focus:border-sky-500"
-                  />
-                </div>
-              </div>
-
-              <div className="bg-slate-950/70 border border-slate-800 rounded-xl px-3.5 py-2.5 flex items-center justify-between text-xs">
-                <span className="text-slate-400 flex items-center gap-1.5">
-                  <Clock className="w-3.5 h-3.5 text-sky-400" />
-                  Tempo Total (Partida → Corte):
-                </span>
-                <span className="font-mono font-extrabold text-emerald-400 text-sm">
-                  {vooHorasCalculado > 0 ? `${vooHorasCalculado.toFixed(2)} hs` : '--'}
-                </span>
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-[11px] font-semibold text-slate-400 mb-1">
-                    PAX
-                  </label>
-                  <input
-                    type="number"
-                    inputMode="numeric"
-                    min={0}
-                    value={vooPax}
-                    onChange={(e) => setVooPax(e.target.value)}
-                    placeholder="0"
-                    className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-sm text-white focus:outline-none focus:border-sky-500"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11px] font-semibold text-slate-400 mb-1">
-                    P/C
-                  </label>
-                  <input
-                    type="number"
-                    inputMode="numeric"
-                    min={0}
-                    value={vooPc}
-                    onChange={(e) => setVooPc(e.target.value)}
-                    placeholder="0"
-                    className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-sm text-white focus:outline-none focus:border-sky-500"
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-[11px] font-semibold text-slate-400 mb-1">
-                    Piloto em Comando (PIC) *
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={vooPiloto}
-                    onChange={(e) => setVooPiloto(e.target.value)}
-                    placeholder="Nome do Comandante"
-                    className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-sm text-white focus:outline-none focus:border-sky-500"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11px] font-semibold text-slate-400 mb-1">
-                    CANAC (6 dígitos)
-                  </label>
-                  <input
-                    type="text"
-                    inputMode="numeric"
-                    maxLength={6}
-                    value={vooCanac}
-                    onChange={(e) => setVooCanac(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                    placeholder="123456"
-                    className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-sm font-mono text-white focus:outline-none focus:border-sky-500"
-                  />
-                </div>
-              </div>
-
-              <div>
-                <label className="block text-[11px] font-semibold text-slate-400 mb-1">
-                  Ocorrências / Observações
-                </label>
-                <textarea
-                  rows={2}
-                  value={vooDescricao}
-                  onChange={(e) => setVooDescricao(e.target.value)}
-                  placeholder="Voo normal, sem discrepâncias..."
-                  className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-sm text-white focus:outline-none focus:border-sky-500"
-                />
-              </div>
-
-              {vooFormError && (
-                <div className="bg-red-950/50 border border-red-500/40 rounded-xl px-3 py-2 text-xs text-red-300">
-                  {vooFormError}
-                </div>
-              )}
-
-              <button
-                type="submit"
-                disabled={isSavingVoo}
-                className="w-full py-3.5 rounded-xl bg-sky-500 hover:bg-sky-600 disabled:opacity-50 text-white font-bold text-sm cursor-pointer shadow-lg"
-              >
-                {isSavingVoo
-                  ? 'Salvando...'
-                  : isOnline
-                  ? 'Registrar Voo no Diário'
-                  : 'Salvar Voo Offline no Aparelho'}
-              </button>
-            </form>
-          </div>
-        </div>
-      )}
+      <VooDetailAuditModal
+        voo={detailVoo}
+        aeronave={aeronave}
+        userRole="piloto"
+        actorNome={pilotoUser?.nome || ''}
+        actorDocumento={pilotoUser?.canac ? `ANAC ${pilotoUser.canac}` : undefined}
+        isOnline={isOnline}
+        onClose={() => setDetailVoo(null)}
+        onSignPiloto={handleSignPiloto}
+        onRectify={openRetificarVoo}
+        onResolveDiscrepancia={handleResolveDiscrepancia}
+      />
 
       {/* Modal de Visualização Offline-First de PDF / Imagem */}
       {pdfPreview && (

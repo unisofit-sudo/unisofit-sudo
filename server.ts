@@ -15,6 +15,11 @@ import {
   deleteAeronave,
   getHistoricoVoos,
   addVoo,
+  signVooPilot,
+  signVooOperator,
+  signVoosOperatorBatch,
+  rectifyVoo,
+  resolveDiscrepanciaVoo,
   deleteVoo,
   getComponentes,
   addComponente,
@@ -507,7 +512,7 @@ async function startServer() {
     }
   });
 
-  // --- HISTÓRICO DE VOOS ---
+  // --- HISTÓRICO DE VOOS (DIÁRIO DE BORDO RBAC 91) ---
   app.get('/api/historico', async (req, res) => {
     try {
       const aeronaveId = req.query.aeronaveId as string;
@@ -520,7 +525,7 @@ async function startServer() {
 
   app.post('/api/historico', async (req, res) => {
     try {
-      const voo = req.body;
+      const voo = { ...(req.body || {}) };
       if (!voo.id) voo.id = 'voo_' + Math.random().toString(36).substr(2, 9);
       voo.de = voo.de ? String(voo.de).trim().toUpperCase().slice(0, 4) : undefined;
       voo.para = voo.para ? String(voo.para).trim().toUpperCase().slice(0, 4) : undefined;
@@ -531,11 +536,166 @@ async function startServer() {
       voo.pax = voo.pax !== undefined && voo.pax !== '' ? parseInt(String(voo.pax).replace(/\D/g, ''), 10) || 0 : 0;
       voo.pc = voo.pc !== undefined && voo.pc !== '' ? parseInt(String(voo.pc).replace(/\D/g, ''), 10) || 0 : 0;
       voo.canac = voo.canac ? String(voo.canac).replace(/\D/g, '').slice(0, 6) : undefined;
+      voo.funcaoPiloto = voo.funcaoPiloto ? String(voo.funcaoPiloto).trim().slice(0, 10) : 'P1';
       voo.horasVoo = Number(voo.horasVoo || 0);
+      voo.horasDiurno =
+        voo.horasDiurno !== undefined && voo.horasDiurno !== ''
+          ? Math.max(0, Number(voo.horasDiurno))
+          : undefined;
+      voo.horasNoturno =
+        voo.horasNoturno !== undefined && voo.horasNoturno !== ''
+          ? Math.max(0, Number(voo.horasNoturno))
+          : 0;
+      voo.horasIfr =
+        voo.horasIfr !== undefined && voo.horasIfr !== '' ? Math.max(0, Number(voo.horasIfr)) : 0;
+      voo.combustivelTotal = voo.combustivelTotal
+        ? String(voo.combustivelTotal).trim().slice(0, 100)
+        : undefined;
+      voo.cargaTotal = voo.cargaTotal ? String(voo.cargaTotal).trim().slice(0, 100) : undefined;
+      voo.naturezaVoo = voo.naturezaVoo ? String(voo.naturezaVoo).trim() : 'privado';
+      voo.segundoTripulanteNome = voo.segundoTripulanteNome
+        ? String(voo.segundoTripulanteNome).trim().slice(0, 255)
+        : undefined;
+      voo.segundoTripulanteCanac = voo.segundoTripulanteCanac
+        ? String(voo.segundoTripulanteCanac).replace(/\D/g, '').slice(0, 6) || undefined
+        : undefined;
+      voo.segundoTripulanteFuncao = voo.segundoTripulanteFuncao
+        ? String(voo.segundoTripulanteFuncao).trim().slice(0, 10)
+        : undefined;
+      voo.discrepanciaStatus =
+        voo.discrepanciaStatus === 'com_discrepancias' ? 'com_discrepancias' : 'sem_discrepancias';
+      voo.discrepanciaTexto = voo.discrepanciaTexto ? String(voo.discrepanciaTexto).trim() : undefined;
+      voo.discrepanciaDetectadaPor = voo.discrepanciaDetectadaPor
+        ? String(voo.discrepanciaDetectadaPor).trim()
+        : undefined;
       const created = await addVoo(voo);
       res.status(201).json(created);
     } catch (error: any) {
-      res.status(500).json({ error: error.message });
+      res.status(error?.statusCode || 500).json({ error: error.message });
+    }
+  });
+
+  app.post('/api/historico/:id/assinar-piloto', async (req, res) => {
+    try {
+      const { nome, canac } = req.body || {};
+      const updated = await signVooPilot(req.params.id, {
+        nome: String(nome || '').trim(),
+        canac: canac ? String(canac).replace(/\D/g, '').slice(0, 6) : undefined,
+      });
+      res.json(updated);
+    } catch (error: any) {
+      res.status(error?.statusCode || 500).json({ error: error.message });
+    }
+  });
+
+  app.post('/api/historico/:id/assinar-operador', async (req, res) => {
+    try {
+      const { nome, perfil, documento } = req.body || {};
+      const validPerfil = perfil === 'admin' ? 'admin' : 'cliente';
+      const updated = await signVooOperator(req.params.id, {
+        nome: String(nome || 'Operador').trim(),
+        perfil: validPerfil,
+        documento: documento ? String(documento).trim() : undefined,
+      });
+      res.json(updated);
+    } catch (error: any) {
+      res.status(error?.statusCode || 500).json({ error: error.message });
+    }
+  });
+
+  app.post('/api/historico/assinar-operador-lote', async (req, res) => {
+    try {
+      const { aeronaveId, nome, perfil, documento } = req.body || {};
+      if (!aeronaveId) {
+        return res.status(400).json({ error: 'aeronaveId é obrigatório.' });
+      }
+      const validPerfil = perfil === 'admin' ? 'admin' : 'cliente';
+      const signedCount = await signVoosOperatorBatch(String(aeronaveId), {
+        nome: String(nome || 'Operador').trim(),
+        perfil: validPerfil,
+        documento: documento ? String(documento).trim() : undefined,
+      });
+      res.json({ success: true, signedCount });
+    } catch (error: any) {
+      res.status(error?.statusCode || 500).json({ error: error.message });
+    }
+  });
+
+  app.put('/api/historico/:id/retificar', async (req, res) => {
+    try {
+      const body = req.body || {};
+      const actor = body.actor || {};
+      const validPerfil =
+        actor.perfil === 'piloto' ||
+        actor.perfil === 'oficina' ||
+        actor.perfil === 'admin' ||
+        actor.perfil === 'cliente'
+          ? actor.perfil
+          : 'cliente';
+
+      const updates: any = { ...body };
+      delete updates.actor;
+      if (updates.de !== undefined)
+        updates.de = updates.de ? String(updates.de).trim().toUpperCase().slice(0, 4) : undefined;
+      if (updates.para !== undefined)
+        updates.para = updates.para ? String(updates.para).trim().toUpperCase().slice(0, 4) : undefined;
+      if (updates.partida !== undefined)
+        updates.partida = updates.partida ? String(updates.partida).trim().slice(0, 5) : undefined;
+      if (updates.decolagem !== undefined)
+        updates.decolagem = updates.decolagem ? String(updates.decolagem).trim().slice(0, 5) : undefined;
+      if (updates.pouso !== undefined)
+        updates.pouso = updates.pouso ? String(updates.pouso).trim().slice(0, 5) : undefined;
+      if (updates.corte !== undefined)
+        updates.corte = updates.corte ? String(updates.corte).trim().slice(0, 5) : undefined;
+      if (updates.canac !== undefined)
+        updates.canac = updates.canac ? String(updates.canac).replace(/\D/g, '').slice(0, 6) : undefined;
+      if (updates.segundoTripulanteCanac !== undefined)
+        updates.segundoTripulanteCanac = updates.segundoTripulanteCanac
+          ? String(updates.segundoTripulanteCanac).replace(/\D/g, '').slice(0, 6)
+          : undefined;
+
+      const updated = await rectifyVoo(req.params.id, updates, {
+        nome: String(actor.nome || 'Usuário').trim(),
+        perfil: validPerfil,
+        documento: actor.documento ? String(actor.documento).trim() : undefined,
+      });
+      res.json(updated);
+    } catch (error: any) {
+      res.status(error?.statusCode || 500).json({ error: error.message });
+    }
+  });
+
+  app.post('/api/historico/:id/acao-corretiva', async (req, res) => {
+    try {
+      const { texto, executante, data, actor } = req.body || {};
+      if (!String(texto || '').trim() || !String(executante || '').trim()) {
+        return res
+          .status(400)
+          .json({ error: 'Informe a ação corretiva e a oficina/mecânico executante.' });
+      }
+      const validPerfil =
+        actor?.perfil === 'piloto' ||
+        actor?.perfil === 'oficina' ||
+        actor?.perfil === 'admin' ||
+        actor?.perfil === 'cliente'
+          ? actor.perfil
+          : 'oficina';
+      const updated = await resolveDiscrepanciaVoo(
+        req.params.id,
+        {
+          texto: String(texto).trim(),
+          executante: String(executante).trim(),
+          data: String(data || new Date().toISOString().split('T')[0]).trim(),
+        },
+        {
+          nome: String(actor?.nome || executante).trim(),
+          perfil: validPerfil,
+          documento: actor?.documento ? String(actor.documento).trim() : undefined,
+        }
+      );
+      res.json(updated);
+    } catch (error: any) {
+      res.status(error?.statusCode || 500).json({ error: error.message });
     }
   });
 
@@ -544,7 +704,7 @@ async function startServer() {
       await deleteVoo(req.params.id);
       res.json({ success: true });
     } catch (error: any) {
-      res.status(500).json({ error: error.message });
+      res.status(error?.statusCode || 500).json({ error: error.message });
     }
   });
 
